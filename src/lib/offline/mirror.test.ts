@@ -17,7 +17,6 @@ import { saveLocalPlaybackState } from "@/lib/playback-core";
 
 import { database, mirrorChapterKey, mirrorKey } from "./db";
 import * as mirrorDatabase from "./db";
-import { librarySnapshotRevision, notifyLibraryChanged } from "./library-revision";
 import {
   applyPullBatch,
   readMirrorLibrary,
