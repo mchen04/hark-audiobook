@@ -1,5 +1,7 @@
 import "server-only";
 
+import { brotliCompressSync, constants, gzipSync } from "node:zlib";
+
 import { z } from "zod";
 
 import { auth } from "@/server/auth";
@@ -37,6 +39,62 @@ export function withQuery(
     if (params.kind === "invalid") return Response.json({ error: "Not found" }, { status: 404 });
     return handler({ request, session, params: params.value });
   };
+}
+
+const MIN_COMPRESSED_BYTES = 1024;
+
+export async function compressJsonResponse(
+  request: Request,
+  response: Response,
+): Promise<Response> {
+  const encoding = acceptedEncoding(request.headers.get("accept-encoding"));
+  if (!encoding) return response;
+  if (response.headers.has("content-encoding")) return response;
+  if (!(response.headers.get("content-type") ?? "").startsWith("application/json")) return response;
+  const bytes = Buffer.from(await response.clone().arrayBuffer());
+  if (bytes.byteLength < MIN_COMPRESSED_BYTES) return response;
+  const headers = new Headers(response.headers);
+  headers.set("Content-Encoding", encoding);
+  headers.set("Vary", appendVary(headers.get("Vary"), "Accept-Encoding"));
+  headers.delete("Content-Length");
+  const body =
+    encoding === "br"
+      ? brotliCompressSync(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } })
+      : gzipSync(bytes);
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function acceptedEncoding(header: string | null): "br" | "gzip" | null {
+  if (!header) return null;
+  const weights = new Map<string, number>();
+  for (const part of header.split(",")) {
+    const [coding, ...parameters] = part.trim().toLowerCase().split(";");
+    if (!coding) continue;
+    const quality = parameters
+      .map((parameter) => parameter.trim())
+      .find((parameter) => parameter.startsWith("q="));
+    const weight = quality ? Number(quality.slice(2)) : 1;
+    weights.set(coding, Number.isFinite(weight) ? weight : 1);
+  }
+  const wildcard = weights.get("*") ?? 0;
+  const weight = (coding: string) => weights.get(coding) ?? wildcard;
+  if (weight("br") > 0 && weight("br") >= weight("gzip")) return "br";
+  if (weight("gzip") > 0) return "gzip";
+  return null;
+}
+
+function appendVary(current: string | null, value: string): string {
+  if (!current) return value;
+  return current
+    .split(",")
+    .map((part) => part.trim().toLowerCase())
+    .includes(value.toLowerCase())
+    ? current
+    : `${current}, ${value}`;
 }
 
 export function withMutation<P = Record<string, never>>(
