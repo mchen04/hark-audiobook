@@ -1,11 +1,24 @@
 import { openDB, type DBSchema } from "idb";
 
+import type { LibraryBook } from "@/domain/library";
 import type { PlayerBook } from "@/domain/player";
 import type { TranscriptSentence } from "@/domain/transcript";
 import { withKeyedLock } from "@/lib/keyed-lock";
 
 const DATABASE_NAME = "chapterline-offline-v1";
 export const MEDIA_CACHE = "chapterline-media-v2";
+
+const BY_USER_INDEX_STORES = [
+  "downloads",
+  "deletions",
+  "transcripts",
+  "books",
+  "playbackStates",
+  "tags",
+  "bookTags",
+  "collections",
+  "collectionBooks",
+] as const;
 
 export type OfflineBook = {
   key: string;
@@ -61,6 +74,7 @@ export type MirrorBook = {
   updatedAt: string;
   media: MirrorMediaAsset | null;
   searchText: string;
+  chaptersLoaded?: boolean;
 };
 
 export type MirrorChapter = {
@@ -71,6 +85,25 @@ export type MirrorChapter = {
   title: string;
   startMs: number;
   endMs: number;
+};
+
+export type MirrorBookChapters = {
+  key: string;
+  userId: string;
+  bookId: string;
+  chaptersLoaded?: boolean;
+  chapters: Array<Pick<MirrorChapter, "position" | "title" | "startMs" | "endMs">>;
+};
+
+export type MirrorLibrarySnapshot = {
+  key: string;
+  userId: string;
+  revision: number;
+  version: number;
+  cursor: string | null;
+  books: LibraryBook[];
+  tags: string[];
+  continueBook: LibraryBook | null;
 };
 
 export type MirrorPlaybackState = {
@@ -151,12 +184,10 @@ export interface OfflineDatabase extends DBSchema {
   downloads: {
     key: string;
     value: OfflineBook;
-    indexes: { "by-user": string };
   };
   transcripts: {
     key: string;
     value: StoredChapterTranscript;
-    indexes: { "by-user": string };
   };
   deletions: {
     key: string;
@@ -171,7 +202,6 @@ export interface OfflineDatabase extends DBSchema {
       clearPlaybackHistory?: boolean;
       completedAt?: number;
     };
-    indexes: { "by-user": string };
   };
   cacheEntries: {
     key: string;
@@ -181,37 +211,41 @@ export interface OfflineDatabase extends DBSchema {
   books: {
     key: string;
     value: MirrorBook;
-    indexes: { "by-user": string; "by-user-updated": [string, string] };
   };
   chapters: {
     key: string;
     value: MirrorChapter;
     indexes: { "by-user-book": [string, string] };
   };
+  bookChapters: {
+    key: string;
+    value: MirrorBookChapters;
+  };
+  librarySnapshots: {
+    key: string;
+    value: MirrorLibrarySnapshot;
+  };
   playbackStates: {
     key: string;
     value: MirrorPlaybackState;
-    indexes: { "by-user": string };
   };
   tags: {
     key: string;
     value: MirrorTag;
-    indexes: { "by-user": string };
   };
   bookTags: {
     key: string;
     value: MirrorBookTag;
-    indexes: { "by-user": string; "by-user-book": [string, string] };
+    indexes: { "by-user-book": [string, string] };
   };
   collections: {
     key: string;
     value: MirrorCollection;
-    indexes: { "by-user": string };
   };
   collectionBooks: {
     key: string;
     value: MirrorCollectionBook;
-    indexes: { "by-user": string; "by-user-collection": [string, string] };
+    indexes: { "by-user-collection": [string, string] };
   };
   preferences: {
     key: string;
@@ -231,45 +265,38 @@ export interface OfflineDatabase extends DBSchema {
 export type OfflineDb = Awaited<ReturnType<typeof database>>;
 
 export function database() {
-  return openDB<OfflineDatabase>(DATABASE_NAME, 7, {
+  return openDB<OfflineDatabase>(DATABASE_NAME, 8, {
     upgrade(db, oldVersion, _newVersion, transaction) {
       if (oldVersion < 1) {
-        const downloads = db.createObjectStore("downloads", { keyPath: "key" });
-        downloads.createIndex("by-user", "userId");
+        db.createObjectStore("downloads", { keyPath: "key" });
       }
       if (oldVersion < 2) {
-        const deletions = db.createObjectStore("deletions", { keyPath: "key" });
-        deletions.createIndex("by-user", "userId");
+        db.createObjectStore("deletions", { keyPath: "key" });
       }
       if (oldVersion < 4) {
         const entries = db.createObjectStore("cacheEntries", { keyPath: "url" });
         entries.createIndex("by-user", "userId");
       }
       if (oldVersion < 6) {
-        const transcripts = db.createObjectStore("transcripts", { keyPath: "key" });
-        transcripts.createIndex("by-user", "userId");
+        db.createObjectStore("transcripts", { keyPath: "key" });
       }
       if (oldVersion < 7) {
-        const mirrorBooks = db.createObjectStore("books", { keyPath: "key" });
-        mirrorBooks.createIndex("by-user", "userId");
-        mirrorBooks.createIndex("by-user-updated", ["userId", "updatedAt"]);
+        db.createObjectStore("books", { keyPath: "key" });
 
         db.createObjectStore("chapters", { keyPath: "key" }).createIndex("by-user-book", [
           "userId",
           "bookId",
         ]);
 
-        db.createObjectStore("playbackStates", { keyPath: "key" }).createIndex("by-user", "userId");
-        db.createObjectStore("tags", { keyPath: "key" }).createIndex("by-user", "userId");
+        db.createObjectStore("playbackStates", { keyPath: "key" });
+        db.createObjectStore("tags", { keyPath: "key" });
 
         const mirrorBookTags = db.createObjectStore("bookTags", { keyPath: "key" });
-        mirrorBookTags.createIndex("by-user", "userId");
         mirrorBookTags.createIndex("by-user-book", ["userId", "bookId"]);
 
-        db.createObjectStore("collections", { keyPath: "key" }).createIndex("by-user", "userId");
+        db.createObjectStore("collections", { keyPath: "key" });
 
         const mirrorCollectionBooks = db.createObjectStore("collectionBooks", { keyPath: "key" });
-        mirrorCollectionBooks.createIndex("by-user", "userId");
         mirrorCollectionBooks.createIndex("by-user-collection", ["userId", "collectionId"]);
 
         db.createObjectStore("preferences", { keyPath: "userId" });
@@ -293,6 +320,19 @@ export function database() {
           }
           await removeLegacyBookmarks(await cursor.continue());
         });
+      }
+      if (oldVersion < 8) {
+        db.createObjectStore("bookChapters", { keyPath: "key" });
+        db.createObjectStore("librarySnapshots", { keyPath: "key" });
+        for (const name of BY_USER_INDEX_STORES) {
+          if (!db.objectStoreNames.contains(name)) continue;
+          const store = transaction.objectStore(name);
+          if ((Array.from(store.indexNames) as string[]).includes("by-user"))
+            store.deleteIndex("by-user");
+        }
+        const books = transaction.objectStore("books");
+        if ((Array.from(books.indexNames) as string[]).includes("by-user-updated"))
+          books.deleteIndex("by-user-updated");
       }
     },
   });

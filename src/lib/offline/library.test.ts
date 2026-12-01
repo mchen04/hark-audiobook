@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import "fake-indexeddb/auto";
 import { IDBFactory as FakeIDBFactory } from "fake-indexeddb";
 
-import { database, MEDIA_CACHE, mirrorKey, offlineBookKey } from "./db";
+import { database, MEDIA_CACHE, mirrorKey, mirrorPrefixRange, offlineBookKey } from "./db";
 import { removeOfflineBook } from "./deletion-journal";
 import { projectLocalBookRegistration } from "./local-import-mirror";
 import {
@@ -142,7 +142,7 @@ async function cacheEntryOwners(): Promise<Record<string, string>> {
 
 async function transcriptKeys(): Promise<string[]> {
   const db = await database();
-  return (await db.getAllFromIndex("transcripts", "by-user", USER)).map((row) => row.key);
+  return (await db.getAll("transcripts", mirrorPrefixRange(USER))).map((row) => row.key);
 }
 
 describe("reattaching an offline import to the book the server already has", () => {
@@ -171,10 +171,10 @@ describe("reattaching an offline import to the book the server already has", () 
     ).toStrictEqual(before);
 
     const db = await database();
-    const [sourceMirror, targetMirror, targetChapters] = await Promise.all([
+    const [sourceMirror, targetMirror, targetBundle] = await Promise.all([
       db.get("books", mirrorKey(USER, MINTED)),
       db.get("books", mirrorKey(USER, CANONICAL)),
-      db.getAllFromIndex("chapters", "by-user-book", [USER, CANONICAL]),
+      db.get("bookChapters", mirrorKey(USER, CANONICAL)),
     ]);
     expect(sourceMirror, "the device-minted mirror aggregate survived reconciliation").toBe(
       undefined,
@@ -183,8 +183,8 @@ describe("reattaching an offline import to the book the server already has", () 
       bookId: CANONICAL,
       media: { renditionKey: "kestrel-test-v1" },
     });
-    expect(targetChapters).toEqual([
-      expect.objectContaining({ bookId: CANONICAL, position: 0, endMs: 600_000 }),
+    expect(targetBundle?.chapters).toEqual([
+      expect.objectContaining({ position: 0, endMs: 600_000 }),
     ]);
   });
 
@@ -322,7 +322,7 @@ describe("reattaching an offline import to the book the server already has", () 
     const [state, tags, collectionEdges, session] = await Promise.all([
       db.get("playbackStates", mirrorKey(USER, CANONICAL)),
       db.getAllFromIndex("bookTags", "by-user-book", [USER, CANONICAL]),
-      db.getAllFromIndex("collectionBooks", "by-user", USER),
+      db.getAll("collectionBooks", mirrorPrefixRange(USER)),
       db.get("listeningSessions", mirrorKey(USER, "session-a")),
     ]);
     expect(state).toMatchObject({
@@ -372,7 +372,7 @@ describe("reattaching an offline import to the book the server already has", () 
     expect(await transcriptKeys()).toStrictEqual([`${USER}:${CANONICAL}:000000`]);
     const db = await database();
     expect(
-      (await db.getAllFromIndex("books", "by-user", USER)).map((book) => book.bookId),
+      (await db.getAll("books", mirrorPrefixRange(USER))).map((book) => book.bookId),
       "the abandoned device id still has a library card after duplicate media was removed",
     ).toStrictEqual([CANONICAL]);
   });

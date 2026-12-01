@@ -7,7 +7,7 @@ import {
 } from "@/lib/account-deletion-fence";
 import { selectContinueBook, type LibraryBook } from "@/domain/library";
 import type { PlayerBook } from "@/domain/player";
-import { notifyLibraryChanged } from "./library-revision";
+import { librarySnapshotRevision, notifyLibraryChanged } from "./library-revision";
 import { liveBookDigest } from "./live-book-digest";
 import type { MediaFingerprintKind } from "@/lib/media-fingerprint";
 import { listLocalPlaybackStates } from "@/lib/playback-core";
@@ -18,13 +18,12 @@ import {
 
 import {
   database,
-  mirrorChapterKey,
   mirrorKey,
   mirrorKeyTail,
   mirrorPrefixRange,
   type MirrorBook,
+  type MirrorBookChapters,
   type MirrorBookTag,
-  type MirrorChapter,
   type MirrorCollection,
   type MirrorCollectionBook,
   type MirrorListeningSession,
@@ -33,16 +32,18 @@ import {
   type MirrorTag,
   type OfflineDatabase,
 } from "./db";
-import type { PullBatch, PulledBook } from "./sync-protocol";
+import type { PullBatch, PulledBook, PulledPlaybackState, PulledTag } from "./sync-protocol";
 import { listQueuedMutations } from "@/lib/offline-sync/queue";
 import { withBookProjectionLock } from "@/lib/offline-sync/locks";
 import { replayAcknowledgements } from "@/lib/offline-sync/sequences";
 import { mirrorPatchFor } from "./outbox";
 
-type MirrorStoreName =
+export type MirrorStoreName =
   | "downloads"
   | "books"
   | "chapters"
+  | "bookChapters"
+  | "librarySnapshots"
   | "playbackStates"
   | "tags"
   | "bookTags"
@@ -56,6 +57,8 @@ const MIRROR_STORES: MirrorStoreName[] = [
   "downloads",
   "books",
   "chapters",
+  "bookChapters",
+  "librarySnapshots",
   "playbackStates",
   "tags",
   "bookTags",
@@ -67,6 +70,8 @@ const MIRROR_STORES: MirrorStoreName[] = [
 ];
 
 type MirrorTransaction = IDBPTransaction<OfflineDatabase, MirrorStoreName[], "readwrite">;
+
+const LIBRARY_SNAPSHOT_VERSION = 1;
 
 export type MirrorPlayerBook = {
   playerBook: PlayerBook;
@@ -90,9 +95,10 @@ export async function applyPullBatch(
   digestedBookIds?: readonly string[],
   signal?: AbortSignal,
   acknowledged?: number,
+  options: { chaptersLoaded?: boolean } = {},
 ): Promise<boolean> {
   return withBookProjectionLock(userId, () =>
-    applyPullBatchUnlocked(userId, batch, digestedBookIds, signal, acknowledged),
+    applyPullBatchUnlocked(userId, batch, digestedBookIds, signal, acknowledged, options),
   );
 }
 
@@ -102,6 +108,7 @@ async function applyPullBatchUnlocked(
   digestedBookIds?: readonly string[],
   signal?: AbortSignal,
   acknowledged?: number,
+  options: { chaptersLoaded?: boolean } = {},
 ): Promise<boolean> {
   signal?.throwIfAborted();
   assertAccountWritable(userId);
@@ -133,8 +140,8 @@ async function applyPullBatchUnlocked(
       await transaction.done;
       return true;
     }
-    await clearBookAggregates(transaction, userId, batch.books);
-    await writeBookAggregates(transaction, userId, batch.books);
+    await clearBookAggregates(transaction, userId, batch.books, options.chaptersLoaded !== false);
+    await writeBookAggregates(transaction, userId, batch.books, options.chaptersLoaded !== false);
     await writePlaybackStates(transaction, userId, batch);
     if (batch.complete) {
       await replaceTags(
@@ -196,12 +203,25 @@ async function clearBookAggregates(
   transaction: MirrorTransaction,
   userId: string,
   books: PulledBook[],
+  withChapters: boolean,
 ): Promise<void> {
   const chapters = transaction.objectStore("chapters");
+  const bookChapters = transaction.objectStore("bookChapters");
   const bookTags = transaction.objectStore("bookTags");
+  const counts = await Promise.all([
+    withChapters ? chapters.count() : 0,
+    withChapters ? bookChapters.count() : 0,
+    bookTags.count(),
+  ]);
+  if (counts.every((count) => count === 0)) return;
   await Promise.all(
     books.flatMap((book) => [
-      chapters.delete(mirrorPrefixRange(userId, book.id)),
+      ...(withChapters
+        ? [
+            chapters.delete(mirrorPrefixRange(userId, book.id)),
+            bookChapters.delete(mirrorKey(userId, book.id)),
+          ]
+        : []),
       bookTags.delete(mirrorPrefixRange(userId, book.id)),
     ]),
   );
@@ -211,9 +231,10 @@ async function writeBookAggregates(
   transaction: MirrorTransaction,
   userId: string,
   books: PulledBook[],
+  chaptersLoaded: boolean,
 ): Promise<void> {
   const store = transaction.objectStore("books");
-  const chapters = transaction.objectStore("chapters");
+  const bookChapters = transaction.objectStore("bookChapters");
   const bookTags = transaction.objectStore("bookTags");
   await Promise.all(
     books.flatMap((book) => {
@@ -235,11 +256,9 @@ async function writeBookAggregates(
           ? { ...book.media, renditionKey: book.media.renditionKey || "source-v1" }
           : null,
         searchText: searchTextFor(book),
+        chaptersLoaded,
       };
-      const chapterRows: MirrorChapter[] = book.chapters.map((chapter) => ({
-        key: mirrorChapterKey(userId, book.id, chapter.position),
-        userId,
-        bookId: book.id,
+      const chapterRows: MirrorBookChapters["chapters"] = book.chapters.map((chapter) => ({
         position: chapter.position,
         title: chapter.title,
         startMs: chapter.startMs,
@@ -253,7 +272,17 @@ async function writeBookAggregates(
       }));
       return [
         store.put(record),
-        ...chapterRows.map((chapter) => chapters.put(chapter)),
+        ...(chapterRows.length > 0
+          ? [
+              bookChapters.put({
+                key: mirrorKey(userId, book.id),
+                userId,
+                bookId: book.id,
+                chaptersLoaded,
+                chapters: chapterRows,
+              }),
+            ]
+          : []),
         ...edgeRows.map((edge) => bookTags.put(edge)),
       ];
     }),
@@ -271,6 +300,7 @@ async function writePlaybackStates(
 ): Promise<void> {
   const states = transaction.objectStore("playbackStates");
   const downloads = transaction.objectStore("downloads");
+  const downloadKeys = new Set(await downloads.getAllKeys(mirrorPrefixRange(userId)));
   await Promise.all(
     batch.playbackStates.map(async (state) => {
       const key = mirrorKey(userId, state.bookId);
@@ -294,6 +324,7 @@ async function writePlaybackStates(
         updatedAt: state.updatedAt,
       };
       await states.put(record);
+      if (!downloadKeys.has(key)) return;
       const download = await downloads.get(key);
       if (!download) return;
       await downloads.put({
@@ -319,7 +350,7 @@ async function replaceTags(
   pending: Set<string>,
 ): Promise<void> {
   const store = transaction.objectStore("tags");
-  const existing = await store.index("by-user").getAllKeys(userId);
+  const existing = await store.getAllKeys(mirrorPrefixRange(userId));
   const surviving = new Set(batch.tags.map((tag) => mirrorKey(userId, tag.id)));
   await Promise.all([
     ...existing
@@ -347,7 +378,7 @@ async function replaceCollections(
 ): Promise<void> {
   const store = transaction.objectStore("collections");
   const edges = transaction.objectStore("collectionBooks");
-  const existing = await store.index("by-user").getAllKeys(userId);
+  const existing = await store.getAllKeys(mirrorPrefixRange(userId));
   const surviving = new Set(
     batch.collections.map((collection) => mirrorKey(userId, collection.id)),
   );
@@ -426,8 +457,15 @@ async function applyTombstones(
   imports: Set<string>,
 ): Promise<void> {
   const doomedSet = new Set((batch.tombstones || []).map((tombstone) => tombstone.bookId));
-  const localKeys = await transaction.objectStore("books").index("by-user").getAllKeys(userId);
-  const localIds = localKeys.map(mirrorKeyTail);
+  const emptyKnownLocalSet =
+    digestedBookIds?.length === 0 && !batch.tombstones?.length && !imports.size;
+  const verifyLiveSet = !!(batch.complete && !batch.liveBookIds && digestedBookIds);
+  if (!emptyKnownLocalSet && !doomedSet.size && !batch.liveBookIds && !verifyLiveSet) return;
+  const localIds = emptyKnownLocalSet
+    ? []
+    : (await transaction.objectStore("books").getAllKeys(mirrorPrefixRange(userId))).map(
+        mirrorKeyTail,
+      );
   if (batch.complete && !batch.liveBookIds && digestedBookIds) {
     if (!sameIds(localIds, digestedBookIds)) throw new LiveBookSetChangedError();
   }
@@ -445,13 +483,14 @@ async function applyTombstones(
   const doomedIds = new Set(doomed);
   const books = transaction.objectStore("books");
   const chapters = transaction.objectStore("chapters");
+  const bookChapters = transaction.objectStore("bookChapters");
   const bookTags = transaction.objectStore("bookTags");
   const playbackStates = transaction.objectStore("playbackStates");
   const collectionBooks = transaction.objectStore("collectionBooks");
   const listeningSessions = transaction.objectStore("listeningSessions");
 
   const [edgeKeys, sessionKeyGroups] = await Promise.all([
-    collectionBooks.index("by-user").getAllKeys(userId),
+    collectionBooks.getAllKeys(mirrorPrefixRange(userId)),
     Promise.all(
       doomed.map((bookId) => listeningSessions.index("by-user-book").getAllKeys([userId, bookId])),
     ),
@@ -462,6 +501,7 @@ async function applyTombstones(
       books.delete(mirrorKey(userId, bookId)),
       playbackStates.delete(mirrorKey(userId, bookId)),
       chapters.delete(mirrorPrefixRange(userId, bookId)),
+      bookChapters.delete(mirrorKey(userId, bookId)),
       bookTags.delete(mirrorPrefixRange(userId, bookId)),
     ]),
     ...edgeKeys
@@ -477,6 +517,7 @@ export async function purgeUser(userId: string): Promise<void> {
 
   const books = transaction.objectStore("books");
   const chapters = transaction.objectStore("chapters");
+  const bookChapters = transaction.objectStore("bookChapters");
   const playbackStates = transaction.objectStore("playbackStates");
   const tags = transaction.objectStore("tags");
   const bookTags = transaction.objectStore("bookTags");
@@ -488,6 +529,7 @@ export async function purgeUser(userId: string): Promise<void> {
   const [
     bookKeys,
     chapterKeys,
+    bundleKeys,
     stateKeys,
     tagKeys,
     edgeKeys,
@@ -495,25 +537,28 @@ export async function purgeUser(userId: string): Promise<void> {
     memberKeys,
     sessionKeys,
   ] = await Promise.all([
-    books.index("by-user").getAllKeys(userId),
+    books.getAllKeys(mirrorPrefixRange(userId)),
     chapters.index("by-user-book").getAllKeys(userRange),
-    playbackStates.index("by-user").getAllKeys(userId),
-    tags.index("by-user").getAllKeys(userId),
-    bookTags.index("by-user").getAllKeys(userId),
-    collections.index("by-user").getAllKeys(userId),
-    collectionBooks.index("by-user").getAllKeys(userId),
+    bookChapters.getAllKeys(mirrorPrefixRange(userId)),
+    playbackStates.getAllKeys(mirrorPrefixRange(userId)),
+    tags.getAllKeys(mirrorPrefixRange(userId)),
+    bookTags.getAllKeys(mirrorPrefixRange(userId)),
+    collections.getAllKeys(mirrorPrefixRange(userId)),
+    collectionBooks.getAllKeys(mirrorPrefixRange(userId)),
     listeningSessions.index("by-user-book").getAllKeys(userRange),
   ]);
 
   await Promise.all([
     ...bookKeys.map((key) => books.delete(key)),
     ...chapterKeys.map((key) => chapters.delete(key)),
+    ...bundleKeys.map((key) => bookChapters.delete(key)),
     ...stateKeys.map((key) => playbackStates.delete(key)),
     ...tagKeys.map((key) => tags.delete(key)),
     ...edgeKeys.map((key) => bookTags.delete(key)),
     ...collectionKeys.map((key) => collections.delete(key)),
     ...memberKeys.map((key) => collectionBooks.delete(key)),
     ...sessionKeys.map((key) => listeningSessions.delete(key)),
+    transaction.objectStore("librarySnapshots").delete(userId),
     transaction.objectStore("preferences").delete(userId),
     transaction.objectStore("syncMeta").delete(userId),
   ]);
@@ -618,6 +663,7 @@ export async function healMirrorPlaybackFromLocal(userId: string): Promise<numbe
     }
     assertAccountWritable(userId);
     await transaction.done;
+    if (healed > 0) notifyLibraryChanged();
     return healed;
   } catch (error) {
     abortQuietly(transaction);
@@ -637,14 +683,14 @@ function laterClock(left: string, right: string): string {
 
 export async function localLiveBooks(userId: string): Promise<{ ids: string[]; digest: string }> {
   const db = await database();
-  const ids = (await db.getAllKeysFromIndex("books", "by-user", userId)).map(mirrorKeyTail);
+  const ids = (await db.getAllKeys("books", mirrorPrefixRange(userId))).map(mirrorKeyTail);
   return { ids, digest: await liveBookDigest(ids) };
 }
 
 function sameIds(left: readonly string[], right: readonly string[]): boolean {
   if (left.length !== right.length) return false;
-  const sortedRight = [...right].sort();
-  return [...left].sort().every((id, index) => id === sortedRight[index]);
+  const rightSet = new Set(right);
+  return left.every((id) => rightSet.has(id));
 }
 
 export async function readMirrorLibrary(userId: string): Promise<{
@@ -653,12 +699,31 @@ export async function readMirrorLibrary(userId: string): Promise<{
   continueBook: LibraryBook | null;
 }> {
   const db = await database();
-  const transaction = db.transaction(["books", "playbackStates", "bookTags", "tags"], "readonly");
-  const [books, states, edges, tags] = await Promise.all([
-    transaction.objectStore("books").index("by-user").getAll(userId),
-    transaction.objectStore("playbackStates").index("by-user").getAll(userId),
-    transaction.objectStore("bookTags").index("by-user").getAll(userId),
-    transaction.objectStore("tags").index("by-user").getAll(userId),
+  const revision = librarySnapshotRevision();
+  if (revision !== null) {
+    const lookup = db.transaction(["librarySnapshots", "syncMeta"], "readonly");
+    const [cached, meta] = await Promise.all([
+      lookup.objectStore("librarySnapshots").get(userId),
+      lookup.objectStore("syncMeta").get(userId),
+      lookup.done,
+    ]);
+    if (
+      cached?.version === LIBRARY_SNAPSHOT_VERSION &&
+      cached.revision === revision &&
+      cached.cursor === (meta?.cursor ?? null)
+    )
+      return { books: cached.books, tags: cached.tags, continueBook: cached.continueBook };
+  }
+  const transaction = db.transaction(
+    ["books", "playbackStates", "bookTags", "tags", "syncMeta"],
+    "readonly",
+  );
+  const [books, states, edges, tags, meta] = await Promise.all([
+    transaction.objectStore("books").getAll(mirrorPrefixRange(userId)),
+    transaction.objectStore("playbackStates").getAll(mirrorPrefixRange(userId)),
+    transaction.objectStore("bookTags").getAll(mirrorPrefixRange(userId)),
+    transaction.objectStore("tags").getAll(mirrorPrefixRange(userId)),
+    transaction.objectStore("syncMeta").get(userId),
     transaction.done,
   ]);
 
@@ -677,11 +742,70 @@ export async function readMirrorLibrary(userId: string): Promise<{
   const rows = books.map((book) =>
     toLibraryBook(book, statesByBook.get(book.bookId), tagsByBook.get(book.bookId) ?? []),
   );
-  return {
+  const value = {
     books: rows,
     tags: tags.map((tag) => tag.name).sort(byName),
     continueBook: selectContinueBook(rows),
   };
+  if (revision !== null) {
+    try {
+      await db.put("librarySnapshots", {
+        key: userId,
+        userId,
+        revision,
+        version: LIBRARY_SNAPSHOT_VERSION,
+        cursor: meta?.cursor ?? null,
+        ...value,
+      });
+    } catch {}
+  }
+  return value;
+}
+
+export async function persistPulledLibrarySnapshot(
+  userId: string,
+  revision: number,
+  cursor: string,
+  books: readonly PulledBook[],
+  states: readonly PulledPlaybackState[],
+  tags: readonly PulledTag[],
+): Promise<void> {
+  const stateByBook = new Map(states.map((state) => [state.bookId, state]));
+  const nameByTagId = new Map(tags.map((tag) => [tag.id, tag.name]));
+  const rows: LibraryBook[] = books.map((book) => {
+    const names = book.tagIds
+      .map((tagId) => nameByTagId.get(tagId))
+      .filter((name): name is string => !!name);
+    names.sort(byName);
+    const state = stateByBook.get(book.id);
+    return {
+      id: book.id,
+      title: book.title,
+      author: book.author,
+      narrator: book.narrator,
+      series: book.series,
+      chapterDiagnostic: book.chapterDiagnostic,
+      archivedAt: book.archivedAt,
+      createdAt: book.createdAt,
+      updatedAt: book.updatedAt,
+      tags: names,
+      durationMs: book.media?.durationMs ?? null,
+      positionMs: state?.positionMs ?? null,
+      completed: state?.completed ?? null,
+      progressUpdatedAt: state?.updatedAt ?? null,
+    };
+  });
+  const db = await database();
+  await db.put("librarySnapshots", {
+    key: userId,
+    userId,
+    revision,
+    version: LIBRARY_SNAPSHOT_VERSION,
+    cursor,
+    books: rows,
+    tags: tags.map((tag) => tag.name).sort(byName),
+    continueBook: selectContinueBook(rows),
+  });
 }
 
 function byName(left: string, right: string): number {
@@ -717,16 +841,28 @@ export async function getMirrorPlayerBook(
 ): Promise<MirrorPlayerBook | null> {
   await applyPendingProgressNormalizations(userId, bookId);
   const db = await database();
-  const transaction = db.transaction(["books", "chapters", "playbackStates"], "readonly");
+  const transaction = db.transaction(
+    ["books", "bookChapters", "chapters", "playbackStates"],
+    "readonly",
+  );
   const key = mirrorKey(userId, bookId);
-  const [book, chapters, state] = await Promise.all([
+  const [book, bundle, legacyChapters, state] = await Promise.all([
     transaction.objectStore("books").get(key),
+    transaction.objectStore("bookChapters").get(key),
     transaction.objectStore("chapters").index("by-user-book").getAll([userId, bookId]),
     transaction.objectStore("playbackStates").get(key),
     transaction.done,
   ]);
   if (!book?.media?.durationMs) return null;
   const fingerprintKind = book.media.fingerprintKind;
+  const needsChapters =
+    book.chaptersLoaded !== true &&
+    bundle?.chaptersLoaded !== true &&
+    !bundle?.chapters.length &&
+    legacyChapters.length === 0;
+  const chapters: MirrorBookChapters["chapters"] = needsChapters
+    ? ((await hydrateMirrorBookChapters(userId, bookId)) ?? [])
+    : (bundle?.chapters ?? legacyChapters);
   return {
     playerBook: {
       id: book.bookId,
@@ -761,6 +897,55 @@ export async function getMirrorPlayerBook(
   };
 }
 
+export async function hydrateMirrorBookChapters(
+  userId: string,
+  bookId: string,
+): Promise<MirrorBookChapters["chapters"] | null> {
+  if (typeof fetch !== "function") return null;
+  try {
+    assertAccountWritable(userId);
+    const response = await fetch(`/api/books/${encodeURIComponent(bookId)}/chapters`, {
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+    if (!response.ok) return null;
+    const chapters = chaptersFromPayload(await response.json());
+    if (!chapters) return null;
+    assertAccountWritable(userId);
+    const db = await database();
+    await db.put("bookChapters", {
+      key: mirrorKey(userId, bookId),
+      userId,
+      bookId,
+      chaptersLoaded: true,
+      chapters,
+    });
+    return chapters;
+  } catch {
+    return null;
+  }
+}
+
+function chaptersFromPayload(body: unknown): MirrorBookChapters["chapters"] | null {
+  if (!body || typeof body !== "object" || !("chapters" in body)) return null;
+  const rows = (body as { chapters: unknown }).chapters;
+  if (!Array.isArray(rows)) return null;
+  const parsed: MirrorBookChapters["chapters"] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") return null;
+    const { position, title, startMs, endMs } = row as Record<string, unknown>;
+    if (
+      typeof position !== "number" ||
+      typeof title !== "string" ||
+      typeof startMs !== "number" ||
+      typeof endMs !== "number"
+    )
+      return null;
+    parsed.push({ position, title, startMs, endMs });
+  }
+  return parsed;
+}
+
 export async function listMirrorCollections(
   userId: string,
   bookId: string,
@@ -768,8 +953,8 @@ export async function listMirrorCollections(
   const db = await database();
   const transaction = db.transaction(["collections", "collectionBooks"], "readonly");
   const [collections, members] = await Promise.all([
-    transaction.objectStore("collections").index("by-user").getAll(userId),
-    transaction.objectStore("collectionBooks").index("by-user").getAll(userId),
+    transaction.objectStore("collections").getAll(mirrorPrefixRange(userId)),
+    transaction.objectStore("collectionBooks").getAll(mirrorPrefixRange(userId)),
     transaction.done,
   ]);
   const includes = new Set(

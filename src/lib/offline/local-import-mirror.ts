@@ -29,21 +29,23 @@ export async function projectLocalBookRegistration(
 
   assertAccountWritable(userId);
   const db = await database();
-  const transaction = db.transaction(["books", "chapters"], "readwrite");
+  const transaction = db.transaction(["books", "chapters", "bookChapters"], "readwrite");
   const books = transaction.objectStore("books");
   const chapterStore = transaction.objectStore("chapters");
+  const bookChapterStore = transaction.objectStore("bookChapters");
   const key = mirrorKey(userId, registration.bookId);
   try {
-    const [existing, existingChapters] = await Promise.all([
+    const [existing, existingChapters, existingBundle] = await Promise.all([
       books.get(key),
       chapterStore.index("by-user-book").getAll([userId, registration.bookId]),
+      bookChapterStore.get(key),
     ]);
     const localBook = toMirrorBook(userId, registration, canonical, new Date().toISOString());
 
     if (!existing || !existing.media) {
       await books.put(existing ? { ...existing, media: localBook.media } : localBook);
     }
-    if (!existingChapters.length) {
+    if (!existingChapters.length && !existingBundle?.chapters.length) {
       for (const chapter of toMirrorChapters(userId, registration.bookId, chapters)) {
         await chapterStore.put(chapter);
       }
@@ -67,11 +69,20 @@ export async function rekeyMirroredLocalBook(
   assertAccountWritable(userId);
   const db = await database();
   const transaction = db.transaction(
-    ["books", "chapters", "bookTags", "playbackStates", "collectionBooks", "listeningSessions"],
+    [
+      "books",
+      "chapters",
+      "bookChapters",
+      "bookTags",
+      "playbackStates",
+      "collectionBooks",
+      "listeningSessions",
+    ],
     "readwrite",
   );
   const books = transaction.objectStore("books");
   const chapters = transaction.objectStore("chapters");
+  const bookChapters = transaction.objectStore("bookChapters");
   const bookTags = transaction.objectStore("bookTags");
   const playbackStates = transaction.objectStore("playbackStates");
   const collectionBooks = transaction.objectStore("collectionBooks");
@@ -84,6 +95,8 @@ export async function rekeyMirroredLocalBook(
       targetBook,
       sourceChapters,
       targetChapters,
+      sourceBundle,
+      targetBundle,
       sourceTags,
       targetTags,
       sourceState,
@@ -95,11 +108,13 @@ export async function rekeyMirroredLocalBook(
       books.get(toKey),
       chapters.index("by-user-book").getAll([userId, fromBookId]),
       chapters.index("by-user-book").getAll([userId, toBookId]),
+      bookChapters.get(fromKey),
+      bookChapters.get(toKey),
       bookTags.index("by-user-book").getAll([userId, fromBookId]),
       bookTags.index("by-user-book").getAll([userId, toBookId]),
       playbackStates.get(fromKey),
       playbackStates.get(toKey),
-      collectionBooks.index("by-user").getAll(userId),
+      collectionBooks.getAll(mirrorPrefixRange(userId)),
       listeningSessions.index("by-user-book").getAll([userId, fromBookId]),
     ]);
 
@@ -108,13 +123,22 @@ export async function rekeyMirroredLocalBook(
     }
     if (sourceBook) await books.delete(fromKey);
 
-    if (sourceBook && !targetChapters.length) {
-      const chapterSource = canonical?.chapters || sourceChapters;
-      for (const chapter of toMirrorChapters(userId, toBookId, chapterSource)) {
-        await chapters.put(chapter);
-      }
+    if (sourceBook && !targetChapters.length && !targetBundle?.chapters.length) {
+      const chapterSource = canonical?.chapters || sourceChapters || sourceBundle?.chapters || [];
+      await bookChapters.put({
+        key: toKey,
+        userId,
+        bookId: toBookId,
+        chapters: chapterSource.map((chapter) => ({
+          position: chapter.position,
+          title: chapter.title,
+          startMs: chapter.startMs,
+          endMs: chapter.endMs,
+        })),
+      });
     }
     await chapters.delete(mirrorPrefixRange(userId, fromBookId));
+    await bookChapters.delete(fromKey);
 
     const targetTagKeys = new Set(targetTags.map((edge) => edge.key));
     for (const edge of sourceTags) {

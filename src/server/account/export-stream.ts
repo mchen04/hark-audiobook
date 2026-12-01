@@ -19,9 +19,8 @@ import {
 } from "@/server/db/schema";
 
 import { AsyncChunkChannel } from "./async-chunk-channel";
+import { BOOK_BATCH_SIZE, ROW_BATCH_SIZE } from "./export-batch";
 
-const BOOK_BATCH_SIZE = 100;
-const ROW_BATCH_SIZE = 500;
 const encoder = new TextEncoder();
 
 type ExportAccount = { id: string; email: string; name: string };
@@ -231,19 +230,7 @@ async function loadBookBatch(
   if (!bookRows.length) return { rows: [], cursor: null };
 
   const ids = bookRows.map((book) => book.id);
-  const [mediaRows, chapterRows] = await Promise.all([
-    database
-      .select({
-        bookId: mediaAssets.bookId,
-        originalFilename: mediaAssets.originalFilename,
-        byteSize: mediaAssets.byteSize,
-        fingerprint: mediaAssets.fingerprint,
-        fingerprintKind: mediaAssets.fingerprintKind,
-        renditionKey: mediaAssets.renditionKey,
-        durationMs: mediaAssets.durationMs,
-      })
-      .from(mediaAssets)
-      .where(inArray(mediaAssets.bookId, ids)),
+  const [chapterRows] = await Promise.all([
     database
       .select({
         bookId: chapters.bookId,
@@ -256,7 +243,6 @@ async function loadBookBatch(
       .where(inArray(chapters.bookId, ids))
       .orderBy(asc(chapters.bookId), asc(chapters.position)),
   ]);
-  const mediaByBook = new Map(mediaRows.map((media) => [media.bookId, media]));
   const chaptersByBook = new Map<string, typeof chapterRows>();
   for (const chapter of chapterRows) {
     const grouped = chaptersByBook.get(chapter.bookId);
@@ -264,14 +250,36 @@ async function loadBookBatch(
     else chaptersByBook.set(chapter.bookId, [chapter]);
   }
 
-  const rows = bookRows.map(({ cursorAt, ...book }) => {
-    void cursorAt;
-    return {
-      ...book,
-      media: mediaByBook.get(book.id) || null,
-      chapters: chaptersByBook.get(book.id) || [],
-    };
-  });
+  const rows = bookRows.map(
+    ({
+      cursorAt,
+      mediaBookId,
+      mediaOriginalFilename,
+      mediaByteSize,
+      mediaFingerprint,
+      mediaFingerprintKind,
+      mediaRenditionKey,
+      mediaDurationMs,
+      ...book
+    }) => {
+      void cursorAt;
+      return {
+        ...book,
+        media: mediaBookId
+          ? {
+              bookId: mediaBookId,
+              originalFilename: mediaOriginalFilename,
+              byteSize: mediaByteSize,
+              fingerprint: mediaFingerprint,
+              fingerprintKind: mediaFingerprintKind,
+              renditionKey: mediaRenditionKey,
+              durationMs: mediaDurationMs,
+            }
+          : null,
+        chapters: chaptersByBook.get(book.id) || [],
+      };
+    },
+  );
   const last = bookRows.at(-1)!;
   return {
     rows,
@@ -284,8 +292,16 @@ async function loadBookRows(database: ExportDatabase, userId: string, cursor: Bo
     .select({
       ...getTableColumns(books),
       cursorAt: sql<string>`to_char(${books.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+      mediaBookId: mediaAssets.bookId,
+      mediaOriginalFilename: mediaAssets.originalFilename,
+      mediaByteSize: mediaAssets.byteSize,
+      mediaFingerprint: mediaAssets.fingerprint,
+      mediaFingerprintKind: mediaAssets.fingerprintKind,
+      mediaRenditionKey: mediaAssets.renditionKey,
+      mediaDurationMs: mediaAssets.durationMs,
     })
     .from(books)
+    .leftJoin(mediaAssets, eq(mediaAssets.bookId, books.id))
     .where(
       and(
         eq(books.ownerId, userId),
@@ -308,10 +324,13 @@ async function* jsonArray<T, C>(loadPage: PageLoader<T, C>) {
   while (true) {
     const page = await loadPage(cursor);
     const { rows } = page;
-    for (const row of rows) {
-      if (!first) yield encode(",");
-      yield encode(JSON.stringify(row));
-      first = false;
+    if (rows.length > 0) {
+      let chunk = "";
+      for (const row of rows) {
+        chunk += (first ? "" : ",") + JSON.stringify(row);
+        first = false;
+      }
+      yield encode(chunk);
     }
     if (page.cursor === null) break;
     cursor = page.cursor;

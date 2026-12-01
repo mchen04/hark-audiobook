@@ -5,6 +5,7 @@ import {
   database,
   MEDIA_CACHE,
   offlineBookKey,
+  mirrorPrefixRange,
   withMediaWriteLock,
   type OfflineBook,
   type OfflineDb,
@@ -68,7 +69,7 @@ async function refreshJournaledMedia(
 
 export async function retryPendingOfflineDeletions(userId: string): Promise<void> {
   const db = await database();
-  const pending = await db.getAllFromIndex("deletions", "by-user", userId);
+  const pending = await db.getAll("deletions", mirrorPrefixRange(userId));
   await Promise.all(
     pending
       .filter((entry) => typeof entry.bookId === "string" && !entry.completedAt)

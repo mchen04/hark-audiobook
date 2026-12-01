@@ -15,7 +15,7 @@ import {
 } from "@/lib/offline-sync/normalizations";
 import { saveLocalPlaybackState } from "@/lib/playback-core";
 
-import { database } from "./db";
+import { database, mirrorChapterKey, mirrorKey } from "./db";
 import * as mirrorDatabase from "./db";
 import {
   applyPullBatch,
@@ -184,7 +184,7 @@ describe("applyPullBatch", () => {
 
     for (const store of [
       "books",
-      "chapters",
+      "bookChapters",
       "playbackStates",
       "tags",
       "bookTags",
@@ -277,6 +277,7 @@ describe("applyPullBatch", () => {
 
     expect(await storeContents("books")).toStrictEqual([]);
     expect(await storeContents("chapters")).toStrictEqual([]);
+    expect(await storeContents("bookChapters")).toStrictEqual([]);
     expect(await storeContents("tags")).toStrictEqual([]);
     expect(await storeContents("listeningSessions")).toStrictEqual([]);
   });
@@ -325,7 +326,7 @@ describe("applyPullBatch", () => {
         ],
       }),
     );
-    expect(await storeContents("chapters")).toHaveLength(3);
+    expect((await getMirrorPlayerBook(USER_A, "book-1"))?.playerBook.chapters).toHaveLength(3);
     expect(await storeContents("bookTags")).toHaveLength(2);
 
     await applyPullBatch(
@@ -341,9 +342,38 @@ describe("applyPullBatch", () => {
       }),
     );
 
-    expect(await storeContents("chapters")).toHaveLength(1);
+    expect((await getMirrorPlayerBook(USER_A, "book-1"))?.playerBook.chapters).toHaveLength(1);
     expect(await storeContents("bookTags")).toHaveLength(1);
     expect(await storeContents("tags")).toHaveLength(1);
+  });
+
+  it("drops cached chapters when a later pull says the book has none", async () => {
+    const chapters = [{ position: 0, title: "One", startMs: 0, endMs: 100 }];
+    await applyPullBatch(USER_A, batch({ books: [book("book-1", { chapters })] }));
+    expect((await getMirrorPlayerBook(USER_A, "book-1"))?.playerBook.chapters).toHaveLength(1);
+
+    await applyPullBatch(
+      USER_A,
+      batch({ cursor: "2026-07-03T00:00:00.000Z", books: [book("book-1", { chapters: [] })] }),
+    );
+
+    expect((await getMirrorPlayerBook(USER_A, "book-1"))?.playerBook.chapters).toHaveLength(0);
+  });
+
+  it("keeps cached chapters when a pull arrives without chapter data", async () => {
+    const chapters = [{ position: 0, title: "One", startMs: 0, endMs: 100 }];
+    await applyPullBatch(USER_A, batch({ books: [book("book-1", { chapters })] }));
+
+    await applyPullBatch(
+      USER_A,
+      batch({ cursor: "2026-07-03T00:00:00.000Z", books: [book("book-1", { chapters: [] })] }),
+      undefined,
+      undefined,
+      undefined,
+      { chaptersLoaded: false },
+    );
+
+    expect((await getMirrorPlayerBook(USER_A, "book-1"))?.playerBook.chapters).toHaveLength(1);
   });
 
   it("keeps another account's rows untouched", async () => {
@@ -352,6 +382,44 @@ describe("applyPullBatch", () => {
 
     expect(await listMirrorBooks(USER_B)).toHaveLength(1);
     expect(await listMirrorBooks(USER_A)).toHaveLength(1);
+  });
+
+  it("reads chapter rows stored by a device that has not pulled since the layout change", async () => {
+    const source = book("book-legacy");
+    const db = await database();
+    const transaction = db.transaction(["books", "chapters"], "readwrite");
+    transaction.objectStore("books").put({
+      key: mirrorKey(USER_A, source.id),
+      userId: USER_A,
+      bookId: source.id,
+      title: source.title,
+      author: source.author,
+      narrator: source.narrator,
+      description: source.description,
+      series: source.series,
+      seriesPosition: source.seriesPosition,
+      chapterDiagnostic: source.chapterDiagnostic,
+      archivedAt: source.archivedAt,
+      createdAt: source.createdAt,
+      updatedAt: source.updatedAt,
+      media: source.media ? { ...source.media, renditionKey: "source-v1" } : null,
+      searchText: source.title.toLowerCase(),
+    });
+    transaction.objectStore("chapters").put({
+      key: mirrorChapterKey(USER_A, source.id, 0),
+      userId: USER_A,
+      bookId: source.id,
+      position: 0,
+      title: "Legacy opening",
+      startMs: 0,
+      endMs: 100,
+    });
+    await transaction.done;
+    db.close();
+
+    expect((await getMirrorPlayerBook(USER_A, "book-legacy"))?.playerBook.chapters).toStrictEqual([
+      { id: "book-legacy:0", position: 0, title: "Legacy opening", startMs: 0, endMs: 100 },
+    ]);
   });
 });
 
@@ -409,7 +477,7 @@ describe("tombstones", () => {
 
     expect((await listMirrorBooks(USER_A)).map((row) => row.id)).toStrictEqual(["book-1"]);
     expect(await storeContents("playbackStates")).toHaveLength(1);
-    expect(await storeContents("chapters")).toHaveLength(1);
+    expect((await getMirrorPlayerBook(USER_A, "book-1"))?.playerBook.chapters).toHaveLength(1);
     expect(await storeContents("collectionBooks")).toHaveLength(1);
     expect(await storeContents("listeningSessions")).toStrictEqual([]);
   });
@@ -802,12 +870,31 @@ describe("purgeUser", () => {
       });
     await applyPullBatch(USER_A, populated("a"));
     await applyPullBatch(USER_B, populated("b"));
+    const legacy = await database();
+    const legacyChapters = legacy.transaction("chapters", "readwrite");
+    for (const [userId, bookId] of [
+      [USER_A, "a-book"],
+      [USER_B, "b-book"],
+    ] as const) {
+      legacyChapters.store.put({
+        key: mirrorChapterKey(userId, bookId, 0),
+        userId,
+        bookId,
+        position: 0,
+        title: "Legacy",
+        startMs: 0,
+        endMs: 1,
+      });
+    }
+    await legacyChapters.done;
+    legacy.close();
 
     await purgeUser(USER_A);
 
     const stores = [
       "books",
       "chapters",
+      "bookChapters",
       "playbackStates",
       "tags",
       "bookTags",
@@ -1144,4 +1231,108 @@ it("creates a new tag name with its queued edge after an overlapping pull", asyn
     release();
     spy.mockRestore();
   }
+});
+
+describe("chapter hydration", () => {
+  it("fetches chapters once when the initial pull skipped them", async () => {
+    await applyPullBatch(
+      USER_A,
+      batch({
+        books: [
+          book("book-1", {
+            chapters: [],
+            media: {
+              originalFilename: "book-1.mp3",
+              mimeType: "audio/mpeg",
+              byteSize: 1_000_000,
+              fingerprint: "f".repeat(64),
+              fingerprintKind: "sha256-v1",
+              durationMs: 3_600_000,
+            },
+          }),
+        ],
+      }),
+      undefined,
+      undefined,
+      undefined,
+      { chaptersLoaded: false },
+    );
+    await expect((await database()).getAllKeys("bookChapters")).resolves.toHaveLength(0);
+    const fetchMock = vi.fn(async (url: string) => {
+      expect(url).toBe("/api/books/book-1/chapters");
+      return Response.json({
+        chapters: [
+          { position: 0, title: "Hydrated one", startMs: 0, endMs: 100 },
+          { position: 1, title: "Hydrated two", startMs: 100, endMs: 200 },
+        ],
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const first = await getMirrorPlayerBook(USER_A, "book-1");
+    expect(first?.playerBook.chapters.map((chapter) => chapter.title)).toEqual([
+      "Hydrated one",
+      "Hydrated two",
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const second = await getMirrorPlayerBook(USER_A, "book-1");
+    expect(second?.playerBook.chapters).toHaveLength(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
+  });
+
+  it("does not fetch when the pull already delivered chapters", async () => {
+    await applyPullBatch(USER_A, batch({ books: [book("book-1")] }));
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const route = await getMirrorPlayerBook(USER_A, "book-1");
+    expect(route?.playerBook.chapters).toHaveLength(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps an empty chapter list authoritative once hydration has run", async () => {
+    await (
+      await database()
+    ).put("bookChapters", {
+      key: mirrorKey(USER_A, "book-1"),
+      userId: USER_A,
+      bookId: "book-1",
+      chaptersLoaded: true,
+      chapters: [],
+    });
+    await applyPullBatch(USER_A, batch({ books: [book("book-1", { chapters: [] })] }));
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const route = await getMirrorPlayerBook(USER_A, "book-1");
+    expect(route?.playerBook.chapters).toStrictEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it("marks known-empty chapters on the book without writing a bundle", async () => {
+    await applyPullBatch(
+      USER_A,
+      batch({ books: [book("book-1", { chapters: [] })] }),
+      undefined,
+      undefined,
+      undefined,
+      { chaptersLoaded: true },
+    );
+    const db = await database();
+    await expect(db.getAllKeys("bookChapters")).resolves.toHaveLength(0);
+    await expect(db.get("books", mirrorKey(USER_A, "book-1"))).resolves.toMatchObject({
+      chaptersLoaded: true,
+    });
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const route = await getMirrorPlayerBook(USER_A, "book-1");
+    expect(route?.playerBook.chapters).toStrictEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
 });

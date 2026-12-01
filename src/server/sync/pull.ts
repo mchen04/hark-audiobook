@@ -1,6 +1,16 @@
 import "server-only";
 
-import { and, asc, desc, eq, getTableColumns, inArray, sql, type SQLWrapper } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  getTableColumns,
+  inArray,
+  param,
+  sql,
+  type SQLWrapper,
+} from "drizzle-orm";
 
 import type {
   PullBatch,
@@ -30,7 +40,7 @@ import {
   userPreferences,
 } from "@/server/db/schema";
 
-const BOOK_PAGE_SIZE = 200;
+const BOOK_PAGE_SIZE = 10000;
 const RECENT_SESSION_LIMIT = 200;
 const EPOCH_CURSOR = "1970-01-01T00:00:00.000000Z";
 
@@ -45,20 +55,39 @@ function after(column: SQLWrapper, cursor: string) {
 export async function loadPullBatch(
   userId: string,
   since: string | null,
-  options: { finalSnapshotsOnly?: boolean; liveBookDigest?: string | null } = {},
+  options: {
+    finalSnapshotsOnly?: boolean;
+    liveBookDigest?: string | null;
+    pageSize?: number;
+    withChapters?: boolean;
+  } = {},
 ): Promise<PullBatch> {
   return db.transaction(
     async (transaction) => {
       const floor = since || EPOCH_CURSOR;
-      const page = await loadBookPage(transaction, userId, floor);
-      const states = await loadPlaybackStates(transaction, userId, floor, page);
+      const page = await loadBookPage(
+        transaction,
+        userId,
+        floor,
+        options.pageSize ?? BOOK_PAGE_SIZE,
+      );
+      const states = await loadPlaybackStates(
+        transaction,
+        userId,
+        floor,
+        page,
+        page.rows.map((row) => row.id),
+      );
       const window = planTombstoneWindow(since, page);
       const tombstones = await loadTombstones(transaction, userId, window);
       const cursor = page.complete
         ? latest(
             floor,
             page.rows.at(-1)?.cursorAt,
-            states.at(-1)?.cursorAt,
+            states.reduce<string | undefined>(
+              (max, state) => (!max || state.cursorAt > max ? state.cursorAt : max),
+              undefined,
+            ),
             window.emit && window.advancesCursor ? tombstones.at(-1)?.deletedAt : undefined,
           )
         : page.watermark;
@@ -66,7 +95,7 @@ export async function loadPullBatch(
       const snapshotPage = page.complete || !options.finalSnapshotsOnly;
       const [aggregates, tagRows, collectionRows, preferences, sessions, liveBookIds] =
         await Promise.all([
-          loadBookAggregates(transaction, page.rows),
+          loadBookAggregates(transaction, page.rows, options.withChapters !== false),
           snapshotPage ? loadTags(transaction, userId) : Promise.resolve([]),
           snapshotPage ? loadCollections(transaction, userId) : Promise.resolve([]),
           snapshotPage ? loadPreferences(transaction, userId) : Promise.resolve(null),
@@ -103,6 +132,7 @@ async function loadBookPage(
   transaction: Transaction,
   userId: string,
   floor: string,
+  pageSize: number,
 ): Promise<BookPage> {
   const selection = { ...getTableColumns(books), cursorAt: isoMicros(books.updatedAt) };
   const rows = await transaction
@@ -110,12 +140,12 @@ async function loadBookPage(
     .from(books)
     .where(and(eq(books.ownerId, userId), after(books.updatedAt, floor)))
     .orderBy(asc(books.updatedAt), asc(books.id))
-    .limit(BOOK_PAGE_SIZE + 1);
+    .limit(pageSize + 1);
 
   const plan = planBookPage(
     rows.map((row) => row.cursorAt),
     floor,
-    BOOK_PAGE_SIZE,
+    pageSize,
   );
   if (plan.kind !== "bucket") {
     return {
@@ -147,20 +177,42 @@ async function loadPlaybackStates(
   userId: string,
   floor: string,
   page: BookPage,
+  pageBookIds: string[],
 ) {
-  return transaction
-    .select({ ...getTableColumns(playbackStates), cursorAt: isoMicros(playbackStates.updatedAt) })
-    .from(playbackStates)
-    .where(
-      and(
-        eq(playbackStates.userId, userId),
-        after(playbackStates.updatedAt, floor),
-        ...(page.complete
-          ? []
-          : [sql`${playbackStates.updatedAt} <= ${page.watermark}::timestamptz`]),
-      ),
-    )
-    .orderBy(asc(playbackStates.updatedAt), asc(playbackStates.bookId));
+  const selection = {
+    ...getTableColumns(playbackStates),
+    cursorAt: isoMicros(playbackStates.updatedAt),
+  };
+  const ids = param(pageBookIds);
+  const [forPage, forOthers] = await Promise.all([
+    pageBookIds.length
+      ? transaction
+          .select(selection)
+          .from(playbackStates)
+          .where(
+            and(
+              eq(playbackStates.userId, userId),
+              sql`${playbackStates.bookId} = any(${ids}::uuid[])`,
+            ),
+          )
+          .orderBy(asc(playbackStates.updatedAt), asc(playbackStates.bookId))
+      : Promise.resolve([]),
+    transaction
+      .select(selection)
+      .from(playbackStates)
+      .where(
+        and(
+          eq(playbackStates.userId, userId),
+          after(playbackStates.updatedAt, floor),
+          ...(pageBookIds.length ? [sql`${playbackStates.bookId} <> all(${ids}::uuid[])`] : []),
+          ...(page.complete
+            ? []
+            : [sql`${playbackStates.updatedAt} <= ${page.watermark}::timestamptz`]),
+        ),
+      )
+      .orderBy(asc(playbackStates.updatedAt), asc(playbackStates.bookId)),
+  ]);
+  return [...forPage, ...forOthers];
 }
 
 function toPulledPlaybackState(row: typeof playbackStates.$inferSelect): PulledPlaybackState {
@@ -190,6 +242,7 @@ function toPulledPlaybackState(row: typeof playbackStates.$inferSelect): PulledP
 async function loadBookAggregates(
   transaction: Transaction,
   rows: BookRow[],
+  withChapters = true,
 ): Promise<PulledBook[]> {
   if (!rows.length) return [];
   const ids = rows.map((row) => row.id);
@@ -206,22 +259,32 @@ async function loadBookAggregates(
         durationMs: mediaAssets.durationMs,
       })
       .from(mediaAssets)
-      .where(inArray(mediaAssets.bookId, ids)),
-    transaction
-      .select({
-        bookId: chapters.bookId,
-        position: chapters.position,
-        title: chapters.title,
-        startMs: chapters.startMs,
-        endMs: chapters.endMs,
-      })
-      .from(chapters)
-      .where(inArray(chapters.bookId, ids))
-      .orderBy(asc(chapters.bookId), asc(chapters.position)),
+      .where(sql`${mediaAssets.bookId} = any(${param(ids)}::uuid[])`),
+    withChapters
+      ? transaction
+          .select({
+            bookId: chapters.bookId,
+            position: chapters.position,
+            title: chapters.title,
+            startMs: chapters.startMs,
+            endMs: chapters.endMs,
+          })
+          .from(chapters)
+          .where(sql`${chapters.bookId} = any(${param(ids)}::uuid[])`)
+          .orderBy(asc(chapters.bookId), asc(chapters.position))
+      : Promise.resolve(
+          [] as {
+            bookId: string;
+            position: number;
+            title: string;
+            startMs: number;
+            endMs: number;
+          }[],
+        ),
     transaction
       .select({ bookId: bookTags.bookId, tagId: bookTags.tagId })
       .from(bookTags)
-      .where(inArray(bookTags.bookId, ids))
+      .where(sql`${bookTags.bookId} = any(${param(ids)}::uuid[])`)
       .orderBy(asc(bookTags.bookId), asc(bookTags.tagId)),
   ]);
 

@@ -26,8 +26,8 @@ export type LibraryQuery = {
 
 export function filterLibraryBooks(books: LibraryBook[], input: LibraryQuery): LibraryBook[] {
   const needle = input.query?.trim().toLowerCase();
-  return books
-    .filter((book) => {
+  return sortLibraryBooks(
+    books.filter((book) => {
       if (!matchesLibraryStatus(book, input.status ?? "all")) return false;
       if (input.tag && !book.tags.includes(input.tag)) return false;
       return (
@@ -37,8 +37,9 @@ export function filterLibraryBooks(books: LibraryBook[], input: LibraryQuery): L
           .includes(needle) ||
         book.tags.some((tag) => tag.toLowerCase().includes(needle))
       );
-    })
-    .sort(libraryComparator(input.sort ?? "activity"));
+    }),
+    input.sort ?? "activity",
+  );
 }
 
 function matchesLibraryStatus(book: LibraryBook, status: LibraryStatus): boolean {
@@ -68,17 +69,28 @@ export function selectContinueBook(books: LibraryBook[]): LibraryBook | null {
   return best?.book ?? null;
 }
 
-function libraryComparator(sort: LibrarySort): (left: LibraryBook, right: LibraryBook) => number {
+function sortLibraryBooks(books: LibraryBook[], sort: LibrarySort): LibraryBook[] {
   if (sort === "title" || sort === "author") {
-    return (left, right) =>
-      left[sort].toLowerCase().localeCompare(right[sort].toLowerCase()) ||
-      left.id.localeCompare(right.id);
+    return books
+      .map((book) => ({ book, key: book[sort].toLowerCase() }))
+      .sort(
+        (left, right) =>
+          left.key.localeCompare(right.key) || left.book.id.localeCompare(right.book.id),
+      )
+      .map((entry) => entry.book);
   }
   if (sort === "added")
-    return (left, right) =>
-      right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id);
-  return (left, right) =>
-    activityAt(right).localeCompare(activityAt(left)) || right.id.localeCompare(left.id);
+    return books.sort(
+      (left, right) =>
+        right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id),
+    );
+  return books
+    .map((book) => ({ book, key: activityAt(book) }))
+    .sort(
+      (left, right) =>
+        right.key.localeCompare(left.key) || right.book.id.localeCompare(left.book.id),
+    )
+    .map((entry) => entry.book);
 }
 
 function activityAt(book: LibraryBook): string {

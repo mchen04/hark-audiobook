@@ -204,6 +204,13 @@
       "when": 1786340094546,
       "tag": "0028_purple_pyro",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1796106996187,
+      "tag": "0029_perf_indexes",
+      "breakpoints": true
     }
   ]
 }

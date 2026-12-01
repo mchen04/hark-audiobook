@@ -1,7 +1,7 @@
 import type { BookTranscript } from "@/domain/transcript";
 import { assertAccountWritable } from "@/lib/account-deletion-fence";
 
-import { database, type OfflineDb, type StoredChapterTranscript } from "./db";
+import { database, mirrorPrefixRange, type OfflineDb, type StoredChapterTranscript } from "./db";
 
 function chapterKey(userId: string, bookId: string, chapterIndex: number) {
   return `${userId}:${bookId}:${String(chapterIndex).padStart(6, "0")}`;
@@ -70,7 +70,7 @@ export async function deleteBookTranscript(
 
 export async function listBookIdsWithTranscripts(userId: string): Promise<Set<string>> {
   const db = await database();
-  const keys = await db.getAllKeysFromIndex("transcripts", "by-user", userId);
+  const keys = await db.getAllKeys("transcripts", mirrorPrefixRange(userId));
   const bookIds = new Set<string>();
   const prefix = `${userId}:`;
   for (const key of keys) {
@@ -81,7 +81,7 @@ export async function listBookIdsWithTranscripts(userId: string): Promise<Set<st
 
 export async function deleteAllTranscriptsForUser(userId: string): Promise<void> {
   const db = await database();
-  const keys = await db.getAllKeysFromIndex("transcripts", "by-user", userId);
+  const keys = await db.getAllKeys("transcripts", mirrorPrefixRange(userId));
   if (!keys.length) return;
   const transaction = db.transaction("transcripts", "readwrite");
   await Promise.all([...keys.map((key) => transaction.store.delete(key)), transaction.done]);
