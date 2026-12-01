@@ -125,6 +125,9 @@ export const books = pgTable(
   (table) => [
     index("books_owner_created_id_idx").on(table.ownerId, table.createdAt, table.id),
     index("books_owner_updated_id_idx").on(table.ownerId, table.updatedAt, table.id),
+    index("books_owner_live_idx")
+      .on(table.ownerId)
+      .where(sql`${table.archivedAt} is null`),
     index("books_owner_title_id_idx").on(table.ownerId, sql`lower(${table.title})`, table.id),
     index("books_owner_author_id_idx").on(table.ownerId, sql`lower(${table.author})`, table.id),
     index("books_search_trgm_idx").using(
@@ -175,6 +178,7 @@ export const mediaAssets = pgTable(
   },
   (table) => [
     uniqueIndex("media_assets_book_unique").on(table.bookId),
+    index("media_assets_owner_idx").on(table.ownerId),
     uniqueIndex("media_assets_owner_sha256_unique")
       .on(table.ownerId, table.fingerprintKind, table.fingerprint)
       .where(sql`${table.fingerprintKind} = 'sha256-v1'`),
@@ -230,7 +234,11 @@ export const playbackStates = pgTable(
   },
   (table) => [
     primaryKey({ columns: [table.userId, table.bookId] }),
-    index("playback_states_user_updated_idx").on(table.userId, table.updatedAt),
+    index("playback_states_user_updated_book_idx").on(table.userId, table.updatedAt, table.bookId),
+    index("playback_states_book_idx").on(table.bookId),
+    index("playback_states_continue_idx")
+      .on(table.userId, table.updatedAt.desc(), table.bookId.desc())
+      .where(sql`${table.completed} is not true and ${table.positionMs} > 0`),
     check("playback_position_nonnegative", sql`${table.positionMs} >= 0`),
     check("playback_device_sequence_nonnegative", sql`${table.deviceSequence} >= 0`),
     check(
@@ -255,6 +263,7 @@ export const playbackDeviceSequences = pgTable(
   },
   (table) => [
     primaryKey({ columns: [table.userId, table.bookId, table.deviceId] }),
+    index("playback_device_sequences_book_idx").on(table.bookId),
     check("playback_device_last_sequence_nonnegative", sql`${table.lastSequence} >= 0`),
   ],
 );
@@ -289,6 +298,7 @@ export const playbackActions = pgTable(
       table.recordedAt,
       table.id,
     ),
+    index("playback_actions_book_idx").on(table.bookId),
     check("playback_actions_position_nonnegative", sql`${table.positionMs} >= 0`),
     check(
       "playback_actions_previous_position_nonnegative",
@@ -321,6 +331,7 @@ export const playbackActionReceipts = pgTable(
       table.bookId,
       table.recordedAt,
     ),
+    index("playback_action_receipts_book_idx").on(table.bookId),
   ],
 );
 
@@ -341,6 +352,7 @@ export const legacyBookmarks = pgTable(
   },
   (table) => [
     index("legacy_bookmarks_user_id_idx").on(table.userId, table.id),
+    index("legacy_bookmarks_book_id_idx").on(table.bookId),
     check("legacy_bookmarks_position_nonnegative", sql`${table.positionMs} >= 0`),
   ],
 );
@@ -435,6 +447,7 @@ export const listeningSessions = pgTable(
       table.bookId,
       table.startedAt,
     ),
+    index("listening_sessions_book_idx").on(table.bookId),
     check("listening_sessions_times_valid", sql`${table.endedAt} >= ${table.startedAt}`),
     check(
       "listening_sessions_positions_nonnegative",

@@ -79,6 +79,46 @@ export async function listBooksPage(userId: string, input: LibraryQuery = {}) {
   const sortExpression = librarySortExpression(sort);
   if (cursor) conditions.push(cursorCondition(sort, sortExpression, cursor));
 
+  let activityFilter: SQL | null = null;
+  if (sort === "activity" && !input.tag && !normalizedQuery) {
+    const size = limit + 1;
+    const [bookSide, stateSide] = await Promise.all([
+      db
+        .select({ id: books.id, value: books.updatedAt })
+        .from(books)
+        .leftJoin(
+          playbackStates,
+          and(eq(playbackStates.bookId, books.id), eq(playbackStates.userId, userId)),
+        )
+        .where(and(...conditions))
+        .orderBy(desc(books.updatedAt), desc(books.id))
+        .limit(size),
+      db
+        .select({ id: books.id, value: playbackStates.updatedAt })
+        .from(playbackStates)
+        .innerJoin(books, eq(books.id, playbackStates.bookId))
+        .where(and(eq(playbackStates.userId, userId), ...conditions))
+        .orderBy(desc(playbackStates.updatedAt), desc(books.id))
+        .limit(size),
+    ]);
+    const valueById = new Map<string, Date>();
+    for (const row of [...bookSide, ...stateSide]) {
+      const current = valueById.get(row.id);
+      if (!current || row.value.getTime() > current.getTime()) valueById.set(row.id, row.value);
+    }
+    const activityIds = [...valueById.entries()]
+      .sort((left, right) => {
+        const byValue = right[1].getTime() - left[1].getTime();
+        if (byValue !== 0) return byValue;
+        if (left[0] === right[0]) return 0;
+        return left[0] < right[0] ? 1 : -1;
+      })
+      .slice(0, size)
+      .map(([id]) => id);
+    if (!activityIds.length) return { books: [], nextCursor: null, total: cursor ? null : 0 };
+    activityFilter = inArray(books.id, activityIds);
+  }
+
   const rows = await db
     .select(librarySelection)
     .from(books)
@@ -87,7 +127,7 @@ export async function listBooksPage(userId: string, input: LibraryQuery = {}) {
       playbackStates,
       and(eq(playbackStates.bookId, books.id), eq(playbackStates.userId, userId)),
     )
-    .where(and(...conditions))
+    .where(and(...conditions, ...(activityFilter ? [activityFilter] : [])))
     .orderBy(
       librarySortsAscending(sort) ? asc(sortExpression) : desc(sortExpression),
       librarySortsAscending(sort) ? asc(books.id) : desc(books.id),
@@ -151,11 +191,11 @@ export async function getLibraryOverview(userId: string) {
         and(
           eq(books.ownerId, userId),
           sql`${books.archivedAt} is null`,
-          sql`coalesce(${playbackStates.completed}, false) = false`,
-          sql`coalesce(${playbackStates.positionMs}, 0) > 0`,
+          sql`${playbackStates.completed} is not true`,
+          sql`${playbackStates.positionMs} > 0`,
         ),
       )
-      .orderBy(desc(playbackStates.updatedAt), desc(books.id))
+      .orderBy(sql`${playbackStates.updatedAt} desc nulls last`, sql`${books.id} desc nulls last`)
       .limit(1),
   ]);
 
