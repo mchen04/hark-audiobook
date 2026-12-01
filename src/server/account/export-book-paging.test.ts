@@ -5,9 +5,10 @@ const fixture = await vi.hoisted(async () => {
   const { drizzle } = await import("drizzle-orm/postgres-js");
   const { getTableColumns } = await import("drizzle-orm");
   const { books } = await import("@/server/db/schema");
+  const { BOOK_BATCH_SIZE } = await import("./export-batch");
   const exactCreatedAt = "2026-01-01T00:00:00.123456Z";
   const ids = Array.from(
-    { length: 100 },
+    { length: BOOK_BATCH_SIZE },
     (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
   );
   const bookQueries: unknown[][] = [];
