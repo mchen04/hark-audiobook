@@ -162,6 +162,9 @@ export function toDeviceState(snapshot: MirrorSnapshot): DeviceState {
   for (const chapter of snapshot.chapters) {
     chapterCounts.set(chapter.bookId, (chapterCounts.get(chapter.bookId) || 0) + 1);
   }
+  for (const bundle of snapshot.bookChapters) {
+    chapterCounts.set(bundle.bookId, bundle.chapters.length);
+  }
 
   const tagsByFingerprint = new Map<string, Set<string>>();
   for (const edge of snapshot.bookTags) {

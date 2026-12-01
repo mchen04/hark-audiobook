@@ -157,6 +157,22 @@ async function seedAccount(userId: string) {
     startMs: 0,
     endMs: 1,
   });
+  await db.put("bookChapters", {
+    key: mirrorKey(userId, "book"),
+    userId,
+    bookId: "book",
+    chapters: [{ position: 0, title: "One", startMs: 0, endMs: 1 }],
+  });
+  await db.put("librarySnapshots", {
+    key: userId,
+    userId,
+    revision: 1,
+    version: 1,
+    cursor: null,
+    books: [],
+    tags: [],
+    continueBook: null,
+  });
   await db.put("playbackStates", {
     key: mirrorKey(userId, "book"),
     userId,
@@ -232,6 +248,8 @@ const SEEDED_STORES = [
   "transcripts",
   "books",
   "chapters",
+  "bookChapters",
+  "librarySnapshots",
   "playbackStates",
   "tags",
   "bookTags",

@@ -38,6 +38,13 @@ import { readBookIds } from "./harness/state";
  */
 
 const FIXTURE = path.join(process.cwd(), "tests/fixtures/Downloads/Chapterline-iPhone-Test.mp3");
+
+function chapterCount(snapshot: Awaited<ReturnType<typeof mirror>>): number {
+  return (
+    snapshot.chapters.length +
+    snapshot.bookChapters.reduce((total, bundle) => total + bundle.chapters.length, 0)
+  );
+}
 const FIXTURE_TITLE = "iPhone Downloads Test";
 const DEVICE = "device-eviction-000001";
 
@@ -140,7 +147,7 @@ test("mirror evicted: the library metadata re-pulls from Postgres and comes back
     const recovered = await mirror(page);
     expect(recovered.books.map((book) => book.title)).toStrictEqual(["Renamed Before Eviction"]);
     expect(recovered.syncMeta?.cursor, "the pull cursor was not re-established").toBeTruthy();
-    expect(recovered.chapters.length, "the book's chapters did not come back").toBeGreaterThan(0);
+    expect(chapterCount(recovered), "the book's chapters did not come back").toBeGreaterThan(0);
     // The audio was never involved, so the book is still playable here.
     await expect(
       bookCard(page, "Renamed Before Eviction").getByText(/^[\d.]+ (B|KB|MB|GB) on this device$/),
@@ -179,7 +186,7 @@ test("audio evicted: the book stays visible, never looks playable, and says to r
     await attachDriver(page, account, DEVICE);
     const snapshot = await mirror(page);
     expect(snapshot.books.map((book) => book.title)).toStrictEqual([FIXTURE_TITLE]);
-    expect(snapshot.chapters.length, "the chapters were lost with the audio").toBeGreaterThan(0);
+    expect(chapterCount(snapshot), "the chapters were lost with the audio").toBeGreaterThan(0);
 
     const phoneViewport = page.viewportSize()!;
     await page.getByRole("button", { name: "List view" }).click();

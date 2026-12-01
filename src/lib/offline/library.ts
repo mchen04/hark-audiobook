@@ -46,15 +46,15 @@ export async function listOfflineBooks(userId: string): Promise<OfflineBook[]> {
 
 export async function listStoredOfflineBooks(userId: string): Promise<OfflineBook[]> {
   const db = await database();
-  return db.getAllFromIndex("downloads", "by-user", userId);
+  return db.getAll("downloads", mirrorPrefixRange(userId));
 }
 
 export async function listVisibleStoredOfflineBooks(userId: string): Promise<OfflineBook[]> {
   const db = await database();
   const transaction = db.transaction(["downloads", "deletions"]);
   const [records, deletions] = await Promise.all([
-    transaction.objectStore("downloads").index("by-user").getAll(userId),
-    transaction.objectStore("deletions").index("by-user").getAll(userId),
+    transaction.objectStore("downloads").getAll(mirrorPrefixRange(userId)),
+    transaction.objectStore("deletions").getAll(mirrorPrefixRange(userId)),
   ]);
   await transaction.done;
   const permanentlyDeleted = new Set(

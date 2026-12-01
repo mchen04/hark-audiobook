@@ -41,7 +41,9 @@ import {
 import {
   database,
   MEDIA_CACHE,
+  mirrorPrefixRange,
   type MirrorBook,
+  type MirrorBookChapters,
   type MirrorBookTag,
   type MirrorChapter,
   type MirrorCollection,
@@ -70,6 +72,7 @@ type Origin = { userId: string; deviceId: string };
 export type MirrorSnapshot = {
   books: MirrorBook[];
   chapters: MirrorChapter[];
+  bookChapters: MirrorBookChapters[];
   bookTags: MirrorBookTag[];
   tags: MirrorTag[];
   collections: MirrorCollection[];
@@ -237,6 +240,7 @@ class Driver {
     const [
       books,
       chapters,
+      bookChapters,
       bookTags,
       tags,
       collections,
@@ -245,19 +249,21 @@ class Driver {
       syncMeta,
       downloads,
     ] = await Promise.all([
-      db.getAllFromIndex("books", "by-user", userId),
+      db.getAll("books", mirrorPrefixRange(userId)),
       db.getAllFromIndex("chapters", "by-user-book", IDBKeyRange.bound([userId], [userId, "￿"])),
-      db.getAllFromIndex("bookTags", "by-user", userId),
-      db.getAllFromIndex("tags", "by-user", userId),
-      db.getAllFromIndex("collections", "by-user", userId),
-      db.getAllFromIndex("collectionBooks", "by-user", userId),
-      db.getAllFromIndex("playbackStates", "by-user", userId),
+      db.getAll("bookChapters", mirrorPrefixRange(userId)),
+      db.getAll("bookTags", mirrorPrefixRange(userId)),
+      db.getAll("tags", mirrorPrefixRange(userId)),
+      db.getAll("collections", mirrorPrefixRange(userId)),
+      db.getAll("collectionBooks", mirrorPrefixRange(userId)),
+      db.getAll("playbackStates", mirrorPrefixRange(userId)),
       db.get("syncMeta", userId),
       listStoredOfflineBooks(userId),
     ]);
     return {
       books,
       chapters,
+      bookChapters,
       bookTags,
       tags,
       collections,

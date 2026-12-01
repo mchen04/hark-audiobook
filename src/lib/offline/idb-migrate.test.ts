@@ -3,7 +3,7 @@ import "fake-indexeddb/auto";
 import { IDBFactory as FakeIDBFactory } from "fake-indexeddb";
 import { openDB, type IDBPDatabase } from "idb";
 
-import { database as openOfflineDatabase } from "./db";
+import { database as openOfflineDatabase, mirrorPrefixRange } from "./db";
 
 const OFFLINE_DATABASE = "chapterline-offline-v1";
 const SYNC_DATABASE = "chapterline-sync-v1";
@@ -165,25 +165,27 @@ async function assertReachable(
 }
 
 const OFFLINE_STORE = {
-  downloads: { keyPath: "key", indexes: BY_USER } satisfies StoreShape,
-  deletions: { keyPath: "key", indexes: BY_USER } satisfies StoreShape,
+  downloads: { keyPath: "key", indexes: {} } satisfies StoreShape,
+  deletions: { keyPath: "key", indexes: {} } satisfies StoreShape,
   cacheEntries: { keyPath: "url", indexes: BY_USER } satisfies StoreShape,
-  transcripts: { keyPath: "key", indexes: BY_USER } satisfies StoreShape,
+  transcripts: { keyPath: "key", indexes: {} } satisfies StoreShape,
   books: {
     keyPath: "key",
-    indexes: { "by-user": "userId", "by-user-updated": ["userId", "updatedAt"] },
+    indexes: {},
   } satisfies StoreShape,
   chapters: { keyPath: "key", indexes: BY_USER_BOOK } satisfies StoreShape,
-  playbackStates: { keyPath: "key", indexes: BY_USER } satisfies StoreShape,
-  tags: { keyPath: "key", indexes: BY_USER } satisfies StoreShape,
+  bookChapters: { keyPath: "key", indexes: {} } satisfies StoreShape,
+  librarySnapshots: { keyPath: "key", indexes: {} } satisfies StoreShape,
+  playbackStates: { keyPath: "key", indexes: {} } satisfies StoreShape,
+  tags: { keyPath: "key", indexes: {} } satisfies StoreShape,
   bookTags: {
     keyPath: "key",
-    indexes: { ...BY_USER, ...BY_USER_BOOK },
+    indexes: BY_USER_BOOK,
   } satisfies StoreShape,
-  collections: { keyPath: "key", indexes: BY_USER } satisfies StoreShape,
+  collections: { keyPath: "key", indexes: {} } satisfies StoreShape,
   collectionBooks: {
     keyPath: "key",
-    indexes: { "by-user": "userId", "by-user-collection": ["userId", "collectionId"] },
+    indexes: { "by-user-collection": ["userId", "collectionId"] },
   } satisfies StoreShape,
   preferences: { keyPath: "userId", indexes: {} } satisfies StoreShape,
   listeningSessions: { keyPath: "key", indexes: BY_USER_BOOK } satisfies StoreShape,
@@ -203,12 +205,16 @@ const MIRROR_STORE_NAMES = [
   "syncMeta",
 ] as const;
 
+const ALL_MIRROR_STORE_NAMES = [...MIRROR_STORE_NAMES, "bookChapters", "librarySnapshots"] as const;
+
 const CURRENT_OFFLINE_SCHEMA: SchemaShape = {
   downloads: OFFLINE_STORE.downloads,
   deletions: OFFLINE_STORE.deletions,
   cacheEntries: OFFLINE_STORE.cacheEntries,
   transcripts: OFFLINE_STORE.transcripts,
   ...Object.fromEntries(MIRROR_STORE_NAMES.map((name) => [name, OFFLINE_STORE[name]])),
+  bookChapters: OFFLINE_STORE.bookChapters,
+  librarySnapshots: OFFLINE_STORE.librarySnapshots,
 };
 
 function playerBook(id: string) {
@@ -582,6 +588,59 @@ function offlineFixture(version: number): LegacyVersion {
       schema[store] = OFFLINE_STORE[store];
       rows[store] = mirror[store]!;
     }
+    if (version < 8) {
+      schema.books = {
+        keyPath: "key",
+        indexes: { "by-user": "userId", "by-user-updated": ["userId", "updatedAt"] },
+      };
+    }
+  }
+  if (version >= 8) {
+    schema.bookChapters = OFFLINE_STORE.bookChapters;
+    rows.bookChapters = [
+      {
+        key: `${USER_A}:book-covered`,
+        userId: USER_A,
+        bookId: "book-covered",
+        chapters: [
+          { position: 0, title: "Opening", startMs: 0, endMs: 1_800_000 },
+          { position: 1, title: "Closing", startMs: 1_800_000, endMs: 3_600_000 },
+        ],
+      },
+    ];
+    schema.librarySnapshots = OFFLINE_STORE.librarySnapshots;
+    rows.librarySnapshots = [
+      {
+        key: USER_A,
+        userId: USER_A,
+        revision: 3,
+        version: 1,
+        cursor: null,
+        books: [],
+        tags: [],
+        continueBook: null,
+      },
+    ];
+  }
+  if (version < 8) {
+    for (const store of [
+      "downloads",
+      "deletions",
+      "transcripts",
+      "books",
+      "playbackStates",
+      "tags",
+      "bookTags",
+      "collections",
+      "collectionBooks",
+    ] as const) {
+      const shape = schema[store];
+      if (shape)
+        schema[store] = {
+          keyPath: shape.keyPath,
+          indexes: { "by-user": "userId", ...shape.indexes },
+        };
+    }
   }
   return { version, schema, rows };
 }
@@ -599,7 +658,7 @@ function expectedOffline(fixture: LegacyVersion): Record<string, Record<string, 
   return expected;
 }
 
-const OFFLINE_HISTORY: LegacyVersion[] = [1, 2, 3, 4, 5, 6, 7].map(offlineFixture);
+const OFFLINE_HISTORY: LegacyVersion[] = [1, 2, 3, 4, 5, 6, 7, 8].map(offlineFixture);
 
 const CURRENT_SYNC_SCHEMA: SchemaShape = {
   mutations: { keyPath: "key", indexes: { "by-user": "userId", "by-user-key": ["userId", "key"] } },
@@ -945,8 +1004,8 @@ describe("chapterline-offline-v1 upgrade specifics", () => {
 
       const db = await upgradeOffline();
 
-      expect(db.version).toBe(7);
-      for (const store of MIRROR_STORE_NAMES) {
+      expect(db.version).toBe(8);
+      for (const store of ALL_MIRROR_STORE_NAMES) {
         expect([...db.objectStoreNames], `${store} created`).toContain(store);
         expect(await db.getAll(store), `${store} starts empty`).toStrictEqual([]);
       }
@@ -964,32 +1023,28 @@ describe("chapterline-offline-v1 upgrade specifics", () => {
     },
   );
 
-  it("keeps every mirrored row reachable by key and by index at version 7", async () => {
+  it("keeps every mirrored row reachable after dropping the unused book updated index", async () => {
     await buildFixture(OFFLINE_DATABASE, offlineFixture(7));
 
     const db = await upgradeOffline();
 
     expect(
-      (await db.getAllFromIndex("books", "by-user", USER_A)).map((row) => row.bookId),
+      (await db.getAll("books", mirrorPrefixRange(USER_A))).map((row) => row.bookId),
     ).toStrictEqual(["book-archived", "book-covered"]);
-    expect(
-      (
-        await db.getAllFromIndex("books", "by-user-updated", [USER_A, "2026-07-03T00:00:00.000Z"])
-      ).map((row) => row.bookId),
-    ).toStrictEqual(["book-covered"]);
+    expect(Array.from(db.transaction("books").store.indexNames)).not.toContain("by-user-updated");
     expect(
       (await db.getAllFromIndex("chapters", "by-user-book", [USER_A, "book-covered"])).map(
         (row) => row.position,
       ),
     ).toStrictEqual([0, 1]);
-    expect(await db.getAllFromIndex("playbackStates", "by-user", USER_B)).toHaveLength(1);
+    expect(await db.getAll("playbackStates", mirrorPrefixRange(USER_B))).toHaveLength(1);
     expect(
-      (await db.getAllFromIndex("tags", "by-user", USER_A)).map((row) => row.name).sort(),
+      (await db.getAll("tags", mirrorPrefixRange(USER_A))).map((row) => row.name).sort(),
     ).toStrictEqual(["Classics", "Fiction"]);
     expect(
       await db.getAllFromIndex("bookTags", "by-user-book", [USER_A, "book-covered"]),
     ).toHaveLength(2);
-    expect(await db.getAllFromIndex("collections", "by-user", USER_A)).toHaveLength(1);
+    expect(await db.getAll("collections", mirrorPrefixRange(USER_A))).toHaveLength(1);
     expect(
       (
         await db.getAllFromIndex("collectionBooks", "by-user-collection", [

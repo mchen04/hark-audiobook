@@ -7,16 +7,23 @@ import { afterLaunchPaint } from "@/lib/launch-revalidation";
 import type { OfflineBook } from "@/lib/offline/db";
 import { removeOfflineBook } from "@/lib/offline/deletion-journal";
 import { listOfflineBooks, listVisibleStoredOfflineBooks } from "@/lib/offline/library";
-import { libraryRevision } from "@/lib/offline/library-revision";
+import { libraryRevision, librarySnapshotRevision } from "@/lib/offline/library-revision";
+import { liveBookDigest } from "@/lib/offline/live-book-digest";
 import {
   applyPullBatch,
   getSyncMeta,
   healMirrorPlaybackFromLocal,
   LiveBookSetChangedError,
   localLiveBooks,
+  persistPulledLibrarySnapshot,
   readMirrorLibrary,
 } from "@/lib/offline/mirror";
-import { isPullBatch } from "@/lib/offline/sync-protocol";
+import {
+  isPullBatch,
+  type PulledBook,
+  type PulledPlaybackState,
+  type PulledTag,
+} from "@/lib/offline/sync-protocol";
 import { singleFlight } from "@/lib/single-flight";
 import { replayAcknowledgements } from "@/lib/offline-sync/sequences";
 
@@ -92,7 +99,14 @@ export function useLibraryBooks(
       return;
     }
     const controller = new AbortController();
-    pullOwner.current = { userId, signal: controller.signal };
+    pullOwner.current = {
+      userId,
+      signal: controller.signal,
+      onFirstPaint: () => {
+        setFirstSync((current) => (current === "done" ? "done" : "applied"));
+        setNonce((current) => current + 1);
+      },
+    };
     return () => controller.abort();
   }, [userId]);
 
@@ -290,6 +304,7 @@ type PullOutcome = "applied" | "unauthorized" | "unreachable" | "superseded";
 type PullOwner = {
   userId: string;
   signal: AbortSignal;
+  onFirstPaint?: () => void;
 };
 
 async function revalidate(owner: PullOwner): Promise<PullOutcome> {
@@ -301,32 +316,102 @@ async function revalidate(owner: PullOwner): Promise<PullOutcome> {
 async function pullOnce(owner: PullOwner): Promise<PullOutcome> {
   const { userId } = owner;
   let sendDigest = true;
+  const revisionStart = librarySnapshotRevision();
+  let collected: {
+    books: PulledBook[];
+    states: PulledPlaybackState[];
+    tags: PulledTag[];
+  } | null = null;
+  let firstSyncPull = false;
+  let skipChapters = false;
+  let heldCache: { ids: string[]; digest: string } | null | undefined;
+  let prefetched: Promise<Response | null> | null = null;
   for (let page = 0; page < PULL_PAGE_LIMIT; page += 1) {
     if (owner.signal.aborted) return "unreachable";
     const meta = await getSyncMeta(userId).catch(() => undefined);
     const since = meta?.cursor ? `&since=${encodeURIComponent(meta.cursor)}` : "";
-    const held = sendDigest ? await localLiveBooks(userId).catch(() => null) : null;
+    if (page === 0) {
+      firstSyncPull = !since;
+      skipChapters =
+        firstSyncPull &&
+        (await listVisibleStoredOfflineBooks(userId).then(
+          (stored) => stored.length === 0,
+          () => false,
+        ));
+    }
+    if (sendDigest && heldCache === undefined)
+      heldCache = await localLiveBooks(userId).catch(() => null);
+    const held = sendDigest ? (heldCache ?? null) : null;
+    if (!collected && !since && held?.ids.length === 0 && revisionStart !== null)
+      collected = { books: [], states: [], tags: [] };
     const liveBooks = held ? `&liveBooks=${held.digest}` : "";
+    const chapters = skipChapters ? "&chapters=0" : "";
     try {
       owner.signal.throwIfAborted();
       const acknowledged = await replayAcknowledgements(userId);
       owner.signal.throwIfAborted();
-      const response = await fetch(`/api/sync/pull?snapshots=final${since}${liveBooks}`, {
-        cache: "no-store",
-        signal: owner.signal,
-      });
+      const pageSizeParam = firstSyncPull ? (page > 0 ? "&pageSize=20000" : "&pageSize=1000") : "";
+      const url = `/api/sync/pull?snapshots=final${chapters}${since}${liveBooks}${pageSizeParam}`;
+      const pending = prefetched;
+      prefetched = null;
+      const response =
+        (await pending) ??
+        (await fetch(url, {
+          cache: "no-store",
+          signal: owner.signal,
+        }));
       if (response.status === 401 || response.status === 403) return "unauthorized";
       if (!response.ok) return "unreachable";
       const body: unknown = await response.json();
       if (!isPullBatch(body)) return "unreachable";
-      if (!(await applyPullBatch(userId, body, held?.ids, owner.signal, acknowledged))) {
+      if (firstSyncPull && !body.complete && !prefetched) {
+        const nextSince = `&since=${encodeURIComponent(body.cursor)}`;
+        prefetched = fetch(`/api/sync/pull?snapshots=final${chapters}${nextSince}&pageSize=20000`, {
+          cache: "no-store",
+          signal: owner.signal,
+        }).catch(() => null);
+      }
+      const applied = await applyPullBatch(userId, body, held?.ids, owner.signal, acknowledged, {
+        chaptersLoaded: !chapters,
+      });
+      if (!applied) {
+        prefetched = null;
         if (page === PULL_PAGE_LIMIT - 1) return "superseded";
         continue;
       }
-      if (body.complete) return "applied";
+      if (heldCache) {
+        const ids = new Set(heldCache.ids);
+        for (const book of body.books) ids.add(book.id);
+        for (const tombstone of body.tombstones ?? []) ids.delete(tombstone.bookId);
+        const nextIds = [...ids];
+        heldCache = { ids: nextIds, digest: await liveBookDigest(nextIds) };
+      }
+      if (collected) {
+        collected.books.push(...body.books);
+        collected.states.push(...body.playbackStates);
+        if (body.complete) collected.tags = body.tags;
+        if (collected.books.length > 20_000) collected = null;
+      }
+      if (collected) {
+        const revision = librarySnapshotRevision();
+        if (revision !== null)
+          await persistPulledLibrarySnapshot(
+            userId,
+            revision,
+            body.cursor,
+            collected.books,
+            collected.states,
+            collected.tags,
+          ).catch(() => undefined);
+        owner.onFirstPaint?.();
+      }
+      if (body.complete) {
+        return "applied";
+      }
     } catch (error) {
       if (error instanceof LiveBookSetChangedError) {
         sendDigest = false;
+        heldCache = undefined;
         continue;
       }
       return "unreachable";

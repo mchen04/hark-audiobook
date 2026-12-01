@@ -39,7 +39,7 @@ const TRANSCRIPT_BOOK_TITLE = "Tiny Fixture Book";
 
 const STORES_THAT_MUST_HOLD_A = [
   "chapterline-offline-v1/books",
-  "chapterline-offline-v1/chapters",
+  "chapterline-offline-v1/bookChapters",
   "chapterline-offline-v1/playbackStates",
   "chapterline-offline-v1/tags",
   "chapterline-offline-v1/bookTags",

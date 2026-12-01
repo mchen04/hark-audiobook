@@ -27,22 +27,24 @@ import {
   type MirrorTag,
   type OfflineDatabase,
 } from "./db";
+import type { MirrorStoreName } from "./mirror";
 import { ensurePermanentOfflineBookDeletion } from "./deletion-fence";
 import { notifyLibraryChanged } from "./library-revision";
 import { withBookProjectionLock } from "@/lib/offline-sync/locks";
 
-const PATCH_STORES = [
+const PATCH_STORES: MirrorStoreName[] = [
   "books",
   "chapters",
+  "bookChapters",
   "bookTags",
   "tags",
   "playbackStates",
   "collections",
   "collectionBooks",
   "listeningSessions",
-] as const;
+] as const satisfies MirrorStoreName[];
 
-type PatchStore = (typeof PATCH_STORES)[number];
+type PatchStore = MirrorStoreName;
 type MirrorPatchTransaction = IDBPTransaction<OfflineDatabase, PatchStore[], "readwrite">;
 export type MirrorPatch = (
   transaction: Pick<MirrorPatchTransaction, "objectStore">,
@@ -169,7 +171,7 @@ export async function commitTagList(
   after.delete("");
 
   const db = await database();
-  const vocabulary = await db.getAllFromIndex("tags", "by-user", origin.userId);
+  const vocabulary = await db.getAll("tags", mirrorPrefixRange(origin.userId));
   const idByName = new Map(vocabulary.map((tag) => [tag.name.toLowerCase(), tag.tagId]));
 
   for (const [lowered] of before) {
@@ -470,13 +472,14 @@ async function removeBookAggregate(
   const collectionBooks = transaction.objectStore("collectionBooks");
   const listeningSessions = transaction.objectStore("listeningSessions");
   const [edgeKeys, sessionKeys] = await Promise.all([
-    collectionBooks.index("by-user").getAllKeys(userId),
+    collectionBooks.getAllKeys(mirrorPrefixRange(userId)),
     listeningSessions.index("by-user-book").getAllKeys([userId, bookId]),
   ]);
   await Promise.all([
     transaction.objectStore("books").delete(mirrorKey(userId, bookId)),
     transaction.objectStore("playbackStates").delete(mirrorKey(userId, bookId)),
     transaction.objectStore("chapters").delete(mirrorPrefixRange(userId, bookId)),
+    transaction.objectStore("bookChapters").delete(mirrorKey(userId, bookId)),
     transaction.objectStore("bookTags").delete(mirrorPrefixRange(userId, bookId)),
     ...edgeKeys
       .filter((key) => key.slice(key.lastIndexOf(":") + 1) === bookId)

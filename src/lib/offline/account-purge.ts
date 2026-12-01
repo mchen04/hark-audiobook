@@ -24,7 +24,7 @@ import {
 } from "@/lib/playback-history";
 import { flushPendingPreferences, listPendingPreferenceWrites } from "@/lib/preferences";
 
-import { database, type OfflineDatabase } from "./db";
+import { database, mirrorPrefixRange, type OfflineDatabase } from "./db";
 import { clearLocalDataForUser } from "./library";
 import { purgeUser } from "./mirror";
 
@@ -110,7 +110,7 @@ function asPurgeFailure(what: string, failures: unknown[]): Error {
 
 async function purgeDeletionJournal(userId: string): Promise<void> {
   const db = await database();
-  const keys = await db.getAllKeysFromIndex("deletions", "by-user", userId);
+  const keys = await db.getAllKeys("deletions", mirrorPrefixRange(userId));
   if (!keys.length) return;
   const transaction = db.transaction("deletions", "readwrite");
   await Promise.all([...keys.map((key) => transaction.store.delete(key)), transaction.done]);

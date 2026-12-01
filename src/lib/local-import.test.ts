@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import "fake-indexeddb/auto";
 import { IDBFactory as FakeIDBFactory } from "fake-indexeddb";
 
-import { database, mirrorKey } from "@/lib/offline/db";
+import { database, mirrorKey, mirrorPrefixRange } from "@/lib/offline/db";
 import { commitBookDeletion } from "@/lib/offline/outbox";
 import { listQueuedMutations, withMediaRegistrationLock } from "@/lib/offline-sync";
 
@@ -69,7 +69,7 @@ describe("local MP3 import", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const db = await database();
     expect(
-      (await db.getAllFromIndex("books", "by-user", "mobile-user")).map((book) => book.bookId),
+      (await db.getAll("books", mirrorPrefixRange("mobile-user"))).map((book) => book.bookId),
     ).toStrictEqual(["existing-book"]);
   });
 
