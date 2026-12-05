@@ -5,8 +5,6 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
-import { authClient } from "@/lib/auth-client";
-
 type AccountMenuProps = {
   email: string;
 };
@@ -17,6 +15,7 @@ export function AccountMenu({ email }: AccountMenuProps) {
 
   async function signOut() {
     setPending(true);
+    const { authClient } = await import("@/lib/auth-client");
     await authClient.signOut();
     leave();
   }

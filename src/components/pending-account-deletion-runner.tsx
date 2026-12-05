@@ -2,11 +2,7 @@
 
 import { useEffect, useState } from "react";
 
-import {
-  abandonExpiredAccountDeletion,
-  type AccountDeletionResult,
-  finishPendingAccountDeletion,
-} from "@/lib/account-deletion";
+import type { AccountDeletionResult } from "@/lib/account-deletion";
 import {
   readPendingAccountDeletion,
   subscribeAccountDeletionFence,
@@ -24,7 +20,8 @@ export function PendingAccountDeletionRunner() {
       if (mounted) setPending(hasPending);
       if (!hasPending || running) return;
       running = true;
-      void finishPendingAccountDeletion()
+      void import("@/lib/account-deletion")
+        .then(({ finishPendingAccountDeletion }) => finishPendingAccountDeletion())
         .then((next) => {
           if (!mounted) return;
           setResult(next);
@@ -59,8 +56,10 @@ export function PendingAccountDeletionRunner() {
             className="secondary-button"
             onClick={() => {
               if (expired) {
-                abandonExpiredAccountDeletion();
-                window.location.replace("/login");
+                void import("@/lib/account-deletion").then(({ abandonExpiredAccountDeletion }) => {
+                  abandonExpiredAccountDeletion();
+                  window.location.replace("/login");
+                });
               } else {
                 setResult(null);
                 window.dispatchEvent(new Event("online"));

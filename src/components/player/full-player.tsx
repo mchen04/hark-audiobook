@@ -32,12 +32,16 @@ import { formatClock, formatDurationRounded } from "@/lib/format-time";
 import { getChapterTranscript, getTranscriptChapterIndexes } from "@/lib/offline/transcript-store";
 import type { SuspendedSession } from "@/lib/playback-core";
 
-import { PlayerSheet, type PlayerSheetView } from "./chapter-sheet";
+import type { PlayerSheetView } from "./chapter-sheet";
 import { useCurrentChapter, usePlayback, usePlaybackTime } from "./playback-provider";
 import { usePreferences } from "./preferences-provider";
 import { CoverNowReading, TranscriptPane } from "./transcript-pane";
 import type { SleepMode } from "./use-sleep-timer";
 import { useSuspensionRecovery } from "./use-suspension-recovery";
+
+const PlayerSheet = dynamic(() => import("./chapter-sheet").then((mod) => mod.PlayerSheet), {
+  ssr: false,
+});
 
 const BookDetailsDialog = dynamic(
   () => import("@/components/book/book-details-dialog").then((mod) => mod.BookDetailsDialog),
@@ -357,26 +361,28 @@ export function FullPlayer({
         </section>
       </div>
 
-      <PlayerSheet
-        open={sheetView !== null}
-        view={sheetView || "chapters"}
-        onViewChange={setSheetView}
-        onClose={() => setSheetView(null)}
-        chapters={playerBook.chapters}
-        history={playback.history}
-        historyNotice={playback.historyNotice}
-        activeChapterId={currentChapter?.id ?? null}
-        isPlaying={playback.isPlaying}
-        onChapterSelect={playback.seek}
-        onHistoryRestore={playback.restoreHistoryPosition}
-        diagnostic={details?.chapterDiagnostic}
-      />
-      {details && (
+      {sheetView !== null && (
+        <PlayerSheet
+          open
+          view={sheetView}
+          onViewChange={setSheetView}
+          onClose={() => setSheetView(null)}
+          chapters={playerBook.chapters}
+          history={playback.history}
+          historyNotice={playback.historyNotice}
+          activeChapterId={currentChapter?.id ?? null}
+          isPlaying={playback.isPlaying}
+          onChapterSelect={playback.seek}
+          onHistoryRestore={playback.restoreHistoryPosition}
+          diagnostic={details?.chapterDiagnostic}
+        />
+      )}
+      {details && detailsOpen && (
         <BookDetailsDialog
           details={details}
           mediaFingerprint={mediaFingerprint}
           mediaRenditionKey={mediaRenditionKey}
-          open={detailsOpen}
+          open
           onClose={() => setDetailsOpen(false)}
         />
       )}

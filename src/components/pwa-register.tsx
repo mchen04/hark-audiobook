@@ -4,7 +4,6 @@ import { useEffect } from "react";
 
 import { ACTIVE_USER_KEY } from "@/lib/app-keys";
 import { afterLaunchPaint } from "@/lib/launch-revalidation";
-import { retryAllPendingOfflineDeletions } from "@/lib/offline/deletion-journal";
 
 function warmImportChunks(): void {
   void Promise.allSettled([warmMp3Parser(), import("@/lib/media-hash")]).then(() => {
@@ -30,7 +29,12 @@ export function PwaRegister() {
         typeof requestIdleCallback === "function"
           ? requestIdleCallback
           : (callback: () => void) => window.setTimeout(callback, 3_000);
-      idle(() => void retryAllPendingOfflineDeletions());
+      idle(
+        () =>
+          void import("@/lib/offline/deletion-journal").then(
+            ({ retryAllPendingOfflineDeletions }) => retryAllPendingOfflineDeletions(),
+          ),
+      );
     }
     if (!("serviceWorker" in navigator) || process.env.NODE_ENV !== "production") return;
 

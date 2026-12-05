@@ -1,16 +1,6 @@
 import "server-only";
 
-import {
-  and,
-  asc,
-  desc,
-  eq,
-  getTableColumns,
-  inArray,
-  param,
-  sql,
-  type SQLWrapper,
-} from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, param, sql, type SQLWrapper } from "drizzle-orm";
 
 import type {
   PullBatch,
@@ -71,15 +61,17 @@ export async function loadPullBatch(
         floor,
         options.pageSize ?? BOOK_PAGE_SIZE,
       );
-      const states = await loadPlaybackStates(
-        transaction,
-        userId,
-        floor,
-        page,
-        page.rows.map((row) => row.id),
-      );
       const window = planTombstoneWindow(since, page);
-      const tombstones = await loadTombstones(transaction, userId, window);
+      const [states, tombstones] = await Promise.all([
+        loadPlaybackStates(
+          transaction,
+          userId,
+          floor,
+          page,
+          page.rows.map((row) => row.id),
+        ),
+        loadTombstones(transaction, userId, window),
+      ]);
       const cursor = page.complete
         ? latest(
             floor,
@@ -341,36 +333,28 @@ async function loadCollections(
   userId: string,
 ): Promise<PulledCollection[]> {
   const rows = await transaction
-    .select({ id: collections.id, name: collections.name, updatedAt: collections.updatedAt })
+    .select({
+      id: collections.id,
+      name: collections.name,
+      updatedAt: collections.updatedAt,
+      books: sql<Array<{ bookId: string; position: number }>>`coalesce((
+        select json_agg(
+          json_build_object('bookId', ${collectionBooks.bookId}, 'position', ${collectionBooks.position})
+          order by ${collectionBooks.position} asc
+        )
+        from ${collectionBooks}
+        where ${collectionBooks.collectionId} = ${collections.id}
+      ), '[]'::json)`,
+    })
     .from(collections)
     .where(eq(collections.userId, userId))
     .orderBy(asc(collections.id));
-  if (!rows.length) return [];
-
-  const memberRows = await transaction
-    .select({
-      collectionId: collectionBooks.collectionId,
-      bookId: collectionBooks.bookId,
-      position: collectionBooks.position,
-    })
-    .from(collectionBooks)
-    .where(
-      inArray(
-        collectionBooks.collectionId,
-        rows.map((row) => row.id),
-      ),
-    )
-    .orderBy(asc(collectionBooks.collectionId), asc(collectionBooks.position));
-  const membersByCollection = groupBy(memberRows, (row) => row.collectionId);
 
   return rows.map((row) => ({
     id: row.id,
     name: row.name,
     updatedAt: row.updatedAt.toISOString(),
-    books: (membersByCollection.get(row.id) || []).map((member) => ({
-      bookId: member.bookId,
-      position: member.position,
-    })),
+    books: row.books,
   }));
 }
 

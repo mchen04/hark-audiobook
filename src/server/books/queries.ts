@@ -148,6 +148,10 @@ export async function listBooksPage(userId: string, input: LibraryQuery = {}) {
 
   if (cursor) return { books: await withBookTags(pageRows), nextCursor, total: null };
 
+  if (rows.length <= limit) {
+    return { books: await withBookTags(pageRows), nextCursor: null, total: pageRows.length };
+  }
+
   const [taggedBooks, [total]] = await Promise.all([
     withBookTags(pageRows),
     db
@@ -289,6 +293,12 @@ export async function getBookForUser(userId: string, bookId: string) {
       playbackRateOccurredAt: playbackStates.playbackRateOccurredAt,
       completedOccurredAt: playbackStates.completedOccurredAt,
       stateOccurredAt: playbackStates.stateOccurredAt,
+      tags: sql<string[]>`coalesce((
+        select json_agg(${tags.name} order by ${tags.name})
+        from ${bookTags}
+        join ${tags} on ${tags.id} = ${bookTags.tagId}
+        where ${bookTags.bookId} = ${books.id}
+      ), '[]'::json)`,
     })
     .from(books)
     .leftJoin(mediaAssets, eq(mediaAssets.bookId, books.id))
@@ -300,50 +310,45 @@ export async function getBookForUser(userId: string, bookId: string) {
     .limit(1);
 
   if (!book) return null;
-  const [chapterRows, tagRows] = await Promise.all([
-    db.select().from(chapters).where(eq(chapters.bookId, bookId)).orderBy(chapters.position),
-    db
-      .select({ name: tags.name })
-      .from(bookTags)
-      .innerJoin(tags, eq(tags.id, bookTags.tagId))
-      .where(eq(bookTags.bookId, bookId))
-      .orderBy(asc(tags.name)),
-  ]);
+  const chapterRows = await db
+    .select()
+    .from(chapters)
+    .where(eq(chapters.bookId, bookId))
+    .orderBy(chapters.position);
 
-  return { ...book, chapters: chapterRows, tags: tagRows.map((tag) => tag.name) };
+  return { ...book, chapters: chapterRows };
 }
 
 export async function getNextBookInCollection(userId: string, bookId: string) {
-  const [membership] = await db
-    .select({ collectionId: collectionBooks.collectionId, position: collectionBooks.position })
-    .from(collectionBooks)
-    .innerJoin(collections, eq(collections.id, collectionBooks.collectionId))
-    .where(and(eq(collectionBooks.bookId, bookId), eq(collections.userId, userId)))
-    .orderBy(asc(collectionBooks.position))
-    .limit(1);
-  if (!membership) return null;
-
-  const [next] = await db
-    .select({ id: books.id, title: books.title, collectionName: collections.name })
-    .from(collectionBooks)
-    .innerJoin(books, eq(books.id, collectionBooks.bookId))
-    .innerJoin(collections, eq(collections.id, collectionBooks.collectionId))
-    .leftJoin(
-      playbackStates,
-      and(eq(playbackStates.bookId, books.id), eq(playbackStates.userId, userId)),
+  const rows = await db.execute<{ id: string; title: string; collectionName: string }>(sql`
+    with membership as (
+      select ${collectionBooks.collectionId} as collection_id,
+             ${collectionBooks.position} as position,
+             ${collections.name} as collection_name
+      from ${collectionBooks}
+      join ${collections} on ${collections.id} = ${collectionBooks.collectionId}
+      where ${collectionBooks.bookId} = ${bookId}::uuid
+        and ${collections.userId} = ${userId}
+      order by ${collectionBooks.position} asc
+      limit 1
     )
-    .where(
-      and(
-        eq(collectionBooks.collectionId, membership.collectionId),
-        sql`${collectionBooks.position} > ${membership.position}`,
-        eq(books.ownerId, userId),
-        sql`${books.archivedAt} is null`,
-        sql`coalesce(${playbackStates.completed}, false) = false`,
-      ),
-    )
-    .orderBy(asc(collectionBooks.position))
-    .limit(1);
-  return next || null;
+    select ${books.id} as id,
+           ${books.title} as title,
+           membership.collection_name as "collectionName"
+    from membership
+    join ${collectionBooks} on ${collectionBooks.collectionId} = membership.collection_id
+    join ${books} on ${books.id} = ${collectionBooks.bookId}
+    left join ${playbackStates}
+      on ${playbackStates.bookId} = ${books.id}
+     and ${playbackStates.userId} = ${userId}
+    where ${collectionBooks.position} > membership.position
+      and ${books.ownerId} = ${userId}
+      and ${books.archivedAt} is null
+      and coalesce(${playbackStates.completed}, false) = false
+    order by ${collectionBooks.position} asc
+    limit 1
+  `);
+  return rows[0] || null;
 }
 
 export async function listRecentSessionsForBook(userId: string, bookId: string, limit = 5) {

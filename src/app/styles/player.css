@@ -907,6 +907,16 @@
   margin-top: 0.75rem;
 }
 
+.local-media-gate a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  justify-self: center;
+  min-height: var(--tap);
+  padding: 0 1rem;
+  margin-top: 0.35rem;
+}
+
 .local-media-gate .form-error {
   text-align: left;
 }
