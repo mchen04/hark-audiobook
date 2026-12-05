@@ -134,10 +134,10 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("LibraryClient URL following", () => {
-  it("plays the book the document was opened at", () => {
+  it("plays the book the document was opened at", async () => {
     goTo(`/books/${BOOK_ID}`);
     renderLibrary();
-    expect(screen.getByText("Now playing")).toBeInTheDocument();
+    expect(await screen.findByText("Now playing")).toBeInTheDocument();
   });
 
   it("waits for the device snapshot before deciding a cold book route is missing", async () => {

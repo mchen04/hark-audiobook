@@ -16,13 +16,12 @@ import {
   WaveSine,
   X,
 } from "@phosphor-icons/react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import Image from "next/image";
 import { useSearchParams } from "next/navigation";
 import { memo, useCallback, useDeferredValue, useEffect, useState } from "react";
 
-import { FullPlayer } from "@/components/player/full-player";
-import { LocalMediaGate } from "@/components/player/local-media-gate";
 import { useActiveUserId } from "@/components/use-active-user";
 import { titleMonogram } from "@/lib/book-monogram";
 
@@ -44,6 +43,16 @@ import { useLibraryViewState } from "./library-view-state";
 import { usePageWindow, useSeedFollowingValue } from "./use-derived-reset";
 import { type DeviceIndex, useLibraryBooks } from "./use-library-books";
 import { useOfflineBookRoute } from "./use-offline-book-route";
+
+const FullPlayer = dynamic(
+  () => import("@/components/player/full-player").then((mod) => mod.FullPlayer),
+  { ssr: false },
+);
+
+const LocalMediaGate = dynamic(
+  () => import("@/components/player/local-media-gate").then((mod) => mod.LocalMediaGate),
+  { ssr: false },
+);
 
 type LibraryClientProps = {
   userId?: string;

@@ -386,7 +386,8 @@
   .sort-field {
     position: relative;
     justify-content: center;
-    width: 44px;
+    width: var(--tap);
+    min-height: var(--tap);
     padding: 0;
   }
 
@@ -396,9 +397,9 @@
 
   .sort-field select {
     position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
+    inset: -1px;
+    width: calc(100% + 2px);
+    height: calc(100% + 2px);
     opacity: 0;
   }
 
@@ -569,14 +570,14 @@
 }
 
 .filter-chip {
-  min-height: var(--control);
+  min-height: var(--tap);
   flex: 0 0 auto;
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
-  padding: 0.35rem 0.9rem;
+  padding: 0.45rem 0.95rem;
   font-size: var(--text-sm);
   font-weight: 650;
   white-space: nowrap;
@@ -665,8 +666,8 @@
 
 .book-device-remove {
   display: grid;
-  width: 1.6rem;
-  height: 1.6rem;
+  width: var(--tap);
+  height: var(--tap);
   flex: 0 0 auto;
   place-items: center;
   border: 0;
@@ -682,8 +683,8 @@
 }
 .book-cover-controls > .book-offdevice {
   position: absolute;
+  top: 0.55rem;
   right: 0.55rem;
-  bottom: 0.55rem;
   max-width: none;
   display: inline-flex;
   align-items: center;

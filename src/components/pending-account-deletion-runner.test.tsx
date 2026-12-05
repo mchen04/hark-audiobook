@@ -26,13 +26,13 @@ beforeEach(() => {
   deletion.finish.mockReset();
 });
 
-it("shows a stable account-wide status while the settings provider is torn down", () => {
+it("shows a stable account-wide status while the settings provider is torn down", async () => {
   deletion.finish.mockReturnValue(new Promise(() => undefined));
 
   render(<PendingAccountDeletionRunner />);
 
   expect(screen.getByRole("heading", { name: "Deleting your account…" })).toBeInTheDocument();
-  expect(deletion.finish).toHaveBeenCalledOnce();
+  await waitFor(() => expect(deletion.finish).toHaveBeenCalledOnce());
 });
 
 it("explains how to recover when the server intent expired", async () => {

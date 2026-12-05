@@ -1,0 +1,2 @@
+CREATE INDEX "book_tags_tag_book_idx" ON "book_tags" USING btree ("tag_id","book_id");--> statement-breakpoint
+CREATE INDEX "listening_sessions_user_started_idx" ON "listening_sessions" USING btree ("user_id","started_at");

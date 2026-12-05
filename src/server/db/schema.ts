@@ -421,7 +421,10 @@ export const bookTags = pgTable(
       .notNull()
       .references(() => tags.id, { onDelete: "cascade" }),
   },
-  (table) => [primaryKey({ columns: [table.bookId, table.tagId] })],
+  (table) => [
+    primaryKey({ columns: [table.bookId, table.tagId] }),
+    index("book_tags_tag_book_idx").on(table.tagId, table.bookId),
+  ],
 );
 
 export const listeningSessions = pgTable(
@@ -442,6 +445,7 @@ export const listeningSessions = pgTable(
   },
   (table) => [
     index("listening_sessions_user_id_idx").on(table.userId, table.id),
+    index("listening_sessions_user_started_idx").on(table.userId, table.startedAt),
     index("listening_sessions_user_book_started_idx").on(
       table.userId,
       table.bookId,
